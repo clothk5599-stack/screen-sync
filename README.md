@@ -125,6 +125,8 @@ stops.
 
 Blender **Disconnect**, disabling/reloading the add-on, or loading another
 `.blend` file invalidates the token, closes the endpoint, and clears queued work.
+Closing Blender automatically stops the local Screen Sync bridge and
+invalidates its session. You do not need to disconnect before quitting Blender.
 
 ## Local image import
 
@@ -188,11 +190,11 @@ future send to resume size updates.
 - **Local import fails:** Choose a readable PNG, JPG, or JPEG with non-zero
   pixel dimensions.
 
-To close only the current Figma session, select **Disconnect** in Figma. To stop
-the bridge, select **Disconnect** in Blender. Blender disconnect closes the
-local endpoint, invalidates its session token, and clears pending bridge work.
-Opening another `.blend` file performs the same cleanup before the new file
-loads.
+To close only the current Figma session, select **Disconnect** in Figma. While
+Blender remains open, select **Disconnect** in Blender to stop the bridge.
+Blender disconnect closes the local endpoint, invalidates its session token,
+and clears pending bridge work. Opening another `.blend` file performs the same
+cleanup before the new file loads.
 
 ## Verification record
 
@@ -200,17 +202,18 @@ loads.
 
 | Check | Result |
 | --- | --- |
-| Python add-on tests | Passed: 35 tests, including texture persistence, authenticated session close, stale-token rejection, loopback bridge, and exact package allowlist coverage. |
-| Blender fixture integration | Passed with Blender 5.2.0 LTS using `--python-exit-code 1`; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` and covered project-local packed textures, generated-screen visibility, blank-file initialization, restore backups, and save/reopen behavior. |
+| Python add-on tests | Passed: 36 tests, including texture persistence, authenticated session close, stale-token rejection, loopback bridge, README shutdown documentation, and exact package allowlist coverage. |
+| Blender fixture integration | Passed with Blender 5.2.0 LTS using `--python-exit-code 1`; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` and covered automatic exit cleanup, project-local packed textures, generated-screen visibility, blank-file initialization, restore backups, and save/reopen behavior. |
+| Blender natural-exit reproduction | Passed with an active bridge and no explicit disconnect; output included `SCREEN_SYNC_EXIT_BRIDGE_READY` followed by `Blender quit`. |
 | Bundled template library | Passed with Blender 5.2.0 LTS; output included `SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`. |
 | Package build | Passed from unrelated working directories under `umask 022` and `umask 077`; both archive pairs were byte-identical. |
 | ZIP integrity | Passed for both archives; `unzip -t` reported no errors, paths were safe, contents matched the exact allowlists, all archived files were mode `0644`, and no stale ZIP remained. |
-| Figma plugin Node tests | Passed: 21 tests with the bundled Codex Node runtime, including inline disconnect success and network-failure behavior. |
+| Figma plugin Node tests | 19 of 21 passed with the bundled Codex Node runtime. Two pre-existing `selection.test.js` harness failures remain (`figmaHarness.ui.onmessage is not a function`); all other tests passed, including inline disconnect success and network-failure behavior. |
 
 Final archive SHA-256 values:
 
 ```text
-1b6f7be6d2a8a873a0f1978d18d2820db576220a7e20b52f7b17ac6ddeb28622  figma-screen-sync-blender-0.1.0.zip
+cf4b04cc41bd9e767844e8700a863c4eb38b2c4525096f182493f4e648fd3dd4  figma-screen-sync-blender-0.1.0.zip
 ce4dcd9ec5ec9549ffd1fc6d6bd469f8837a0c71294a8f2360430336a7be0b42  figma-screen-sync-figma-development-source-0.1.0.zip
 ```
 

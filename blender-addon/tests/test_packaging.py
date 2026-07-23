@@ -89,6 +89,22 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("Save the Blender file before sending from Figma", readme)
         self.assertIn("generated screen is visible", readme)
 
+    def test_readme_documents_automatic_bridge_shutdown(self):
+        readme = README.read_text(encoding="utf-8")
+
+        self.assertIn(
+            "Closing Blender automatically stops the local Screen Sync bridge",
+            readme,
+        )
+        self.assertIn(
+            "You do not need to disconnect before quitting Blender",
+            readme,
+        )
+        self.assertNotIn(
+            "To stop the bridge, select **Disconnect** in Blender.",
+            readme,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
