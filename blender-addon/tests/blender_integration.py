@@ -3,6 +3,7 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2984,6 +2985,39 @@ def _assert_addon_registration_and_lifecycle():
         restart_after_exit = bpy.ops.screen_sync.start_bridge()
         if "FINISHED" not in restart_after_exit or not addon.is_bridge_running():
             raise AssertionError("Bridge did not restart after simulated application exit")
+
+        client = socket.create_connection(("127.0.0.1", controller.port), timeout=1)
+        try:
+            client.sendall(
+                b"POST /v1/screens HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: 1000\r\n"
+                b"\r\n"
+                b"{"
+            )
+            deadline = time.monotonic() + 1
+            while (
+                not controller._active_connections
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            if not controller._active_connections:
+                raise AssertionError("Incomplete request was not registered")
+            exit_handler(None)
+            if controller._active_connections:
+                raise AssertionError("exit_pre retained an incomplete request")
+        finally:
+            client.close()
+
+        restart_after_incomplete_request = bpy.ops.screen_sync.start_bridge()
+        if (
+            "FINISHED" not in restart_after_incomplete_request
+            or not addon.is_bridge_running()
+        ):
+            raise AssertionError(
+                "Bridge did not restart after incomplete-request shutdown"
+            )
 
         first_payload = _payload("timer:1", "Timer First")
         second_payload = _payload("timer:2", "Timer Second")
