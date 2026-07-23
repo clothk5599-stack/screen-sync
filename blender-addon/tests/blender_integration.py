@@ -226,6 +226,71 @@ def _assert_blank_import_initializes_template():
         addon.unregister()
 
 
+def _assert_figma_textures_persist_beside_saved_blend():
+    from figma_screen_sync.screen_service import (
+        ScreenSyncError,
+        create_or_update_screen,
+    )
+    from figma_screen_sync.template_resources import ensure_template_resources
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+    _assert_raises(
+        lambda: create_or_update_screen(_payload("persist-unsaved", "Unsaved")),
+        ScreenSyncError,
+        "Save the Blender file before sending from Figma",
+    )
+    if _screen_for_node("persist-unsaved") is not None:
+        raise AssertionError("Unsaved Figma send created a screen")
+
+    with tempfile.TemporaryDirectory(prefix="screen-sync-persistence-") as directory:
+        test_directory = Path(directory)
+        project_path = test_directory / "Project.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+
+        screen = create_or_update_screen(
+            _payload("persist-1", "Hero / Screen")
+        )
+        image = _image(screen)
+        persisted_path = Path(bpy.path.abspath(image.filepath)).resolve()
+        if persisted_path.parent != (test_directory / "ScreenSync").resolve():
+            raise AssertionError(
+                "Figma texture was not stored beside the blend file"
+            )
+        if (
+            not persisted_path.is_file()
+            or persisted_path.read_bytes() != IMAGE_FIXTURE.read_bytes()
+        ):
+            raise AssertionError("Persisted Figma texture bytes are incorrect")
+        if image.packed_file is None:
+            raise AssertionError("Persisted Figma image is not packed")
+
+        first_path = persisted_path
+        updated = create_or_update_screen(
+            _payload("persist-1", "Renamed Hero", 640, 360)
+        )
+        if updated is not screen:
+            raise AssertionError("Resend did not update the existing screen")
+        if Path(bpy.path.abspath(_image(updated).filepath)).resolve() != first_path:
+            raise AssertionError(
+                "Resend changed the identity-stable texture path"
+            )
+        if first_path.read_bytes() != IMAGE_FIXTURE.read_bytes():
+            raise AssertionError("Resend did not replace the persisted PNG")
+
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        bpy.ops.wm.open_mainfile(filepath=str(project_path))
+        reopened = _screen_for_node("persist-1")
+        if reopened is None or _image(reopened).packed_file is None:
+            raise AssertionError("Reopened Figma texture is not packed")
+
+
 def _assert_template_resource_blank_initialization():
     from figma_screen_sync.constants import (
         RESOURCE_COLLECTION_NAME,
@@ -2569,6 +2634,14 @@ def _assert_start_bridge_initializes_blank_file():
             raise AssertionError(
                 "Start Figma Connection did not initialize the resource collection"
             )
+        bridge_directory = tempfile.TemporaryDirectory(
+            prefix="screen-sync-blank-bridge-"
+        )
+        bridge_path = Path(bridge_directory.name) / "BlankBridge.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(bridge_path),
+            check_existing=False,
+        )
         controller = addon.get_bridge_controller()
         if not controller._enqueue_payload(_payload("blank:bridge", "Blank Bridge")):
             raise AssertionError("Blank-file bridge did not accept its first payload")
@@ -2581,6 +2654,8 @@ def _assert_start_bridge_initializes_blank_file():
             raise AssertionError("Blank-file bridge placed output in template resources")
     finally:
         addon.unregister()
+        if "bridge_directory" in locals():
+            bridge_directory.cleanup()
 
 
 def _assert_restore_operator_lifecycle_and_ui():
@@ -2935,11 +3010,22 @@ def main():
 
     _assert_start_bridge_initializes_blank_file()
     _assert_blank_import_initializes_template()
+    _assert_figma_textures_persist_beside_saved_blend()
     _assert_restore_operator_lifecycle_and_ui()
 
     fixture_path = Path(os.environ["SCREEN_SYNC_BLEND_FIXTURE"])
     fixture_mtime_ns = fixture_path.stat().st_mtime_ns
     bpy.ops.wm.open_mainfile(filepath=str(fixture_path))
+    project_directory = tempfile.TemporaryDirectory(
+        prefix="screen-sync-integration-project-"
+    )
+    integration_project_path = (
+        Path(project_directory.name) / "IntegrationProject.blend"
+    )
+    bpy.ops.wm.save_as_mainfile(
+        filepath=str(integration_project_path),
+        check_existing=False,
+    )
 
     import figma_screen_sync.screen_service as screen_service
     from figma_screen_sync.naming import build_names
@@ -3285,6 +3371,7 @@ def main():
     finally:
         output_path.unlink(missing_ok=True)
 
+    project_directory.cleanup()
     print("SCREEN_SYNC_BLENDER_INTEGRATION_PASS")
 
 

@@ -1,7 +1,5 @@
 from dataclasses import dataclass
 from pathlib import Path
-import os
-import tempfile
 import uuid
 
 import bpy
@@ -19,6 +17,7 @@ from .constants import (
 from .conversion import physical_size_mm
 from .models import GeneratedNames, ScreenPayload, ScreenSource
 from .naming import build_names
+from .texture_storage import TextureStorageError, persist_png
 
 
 _GENERATED_BY_KEY = "screen_sync_generated_by"
@@ -147,7 +146,7 @@ def create_or_update_screen(
         width_mm,
         height_mm,
     )
-    image = _load_png_bytes(payload.image_bytes, names.image_name)
+    image = _persist_payload_image(payload, names.image_name)
     try:
         if existing_screen is None:
             return _create_screen(
@@ -326,14 +325,10 @@ def _image_is_shared_with_another_material(material, image) -> bool:
     return False
 
 
-def _load_png_bytes(image_bytes: bytes, image_name: str):
-    temporary_path = None
+def _load_persisted_png(filepath: Path, image_name: str):
     image = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as temporary_file:
-            temporary_file.write(image_bytes)
-            temporary_path = temporary_file.name
-        image = bpy.data.images.load(temporary_path, check_existing=False)
+        image = bpy.data.images.load(str(filepath), check_existing=False)
         image.name = image_name
         image.pack()
         image["screen_sync_generated"] = True
@@ -341,12 +336,18 @@ def _load_png_bytes(image_bytes: bytes, image_name: str):
     except Exception:
         _remove_image(image)
         raise
-    finally:
-        if temporary_path is not None:
-            try:
-                os.unlink(temporary_path)
-            except FileNotFoundError:
-                pass
+
+
+def _persist_payload_image(payload: ScreenPayload, image_name: str):
+    try:
+        filepath = persist_png(
+            bpy.data.filepath,
+            payload.source,
+            payload.image_bytes,
+        )
+    except TextureStorageError as error:
+        raise ScreenSyncError(str(error)) from error
+    return _load_persisted_png(filepath, image_name)
 
 
 def _load_local_image(filepath: str):
