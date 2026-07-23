@@ -451,6 +451,8 @@ def _update_screen(
     previous_image_name = old_image.name if old_image is not None else None
     previous_width_mm, previous_height_mm = _dimensions(screen)
     previous_metadata = _metadata(screen)
+    previous_hide_viewport = screen.hide_viewport
+    previous_hide_render = screen.hide_render
     ownership_id = owned_datablocks.ownership_id
 
     try:
@@ -491,6 +493,8 @@ def _update_screen(
             previous_height_mm,
         )
         _restore_metadata(screen, previous_metadata)
+        screen.hide_viewport = previous_hide_viewport
+        screen.hide_render = previous_hide_render
         raise
 
     if (

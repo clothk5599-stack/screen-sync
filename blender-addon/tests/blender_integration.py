@@ -3355,6 +3355,24 @@ def main():
         }
         raise AssertionError(f"Failed screen creation leaked datablocks: {differences}")
 
+    screen_a.hide_viewport = True
+    screen_a.hide_render = True
+    screen_service._activate = fail_after_datablock_creation
+    try:
+        _assert_raises(
+            lambda: create_or_update_screen(
+                _payload("1:2", "Visibility Rollback Screen")
+            ),
+            RuntimeError,
+            "controlled activation failure",
+        )
+    finally:
+        screen_service._activate = original_activate
+    if not screen_a.hide_viewport or not screen_a.hide_render:
+        raise AssertionError(
+            "Failed screen update did not restore prior visibility flags"
+        )
+
     resized_payload_a = _payload(
         "1:2",
         "Primary Screen Revised",
