@@ -1,0 +1,3292 @@
+import importlib
+import os
+import socket
+import sys
+import tempfile
+import warnings
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import bpy
+
+
+ADDON_ROOT = Path(__file__).resolve().parents[1]
+SCREEN_SYNC_ROOT = ADDON_ROOT.parent
+IMAGE_FIXTURE = SCREEN_SYNC_ROOT / "fixtures" / "screen-320x180.png"
+OWNERSHIP_KEY = "screen_sync_ownership_id"
+GENERATED_MATERIAL_KEY = "screen_sync_generated_material"
+GENERATED_IMAGE_KEY = "screen_sync_generated_image"
+
+
+def _payload(node_id, frame_name, width_px=320, height_px=180):
+    from figma_screen_sync.models import ScreenPayload, ScreenSource
+
+    return ScreenPayload(
+        source=ScreenSource(
+            kind="figma",
+            frame_name=frame_name,
+            file_key="file-a",
+            node_id=node_id,
+        ),
+        width_px=width_px,
+        height_px=height_px,
+        export_scale=1.0,
+        image_bytes=IMAGE_FIXTURE.read_bytes(),
+    )
+
+
+def _dimensions(screen):
+    inputs = screen.modifiers["ScreenCreation"].properties.inputs
+    return inputs.Socket_2.value, inputs.Socket_3.value
+
+
+def _material(screen):
+    return screen.modifiers["ScreenCreation"].properties.inputs.Socket_16.value
+
+
+def _image(screen):
+    return _material(screen).node_tree.nodes["Image Texture"].image
+
+
+def _screen_for_node(node_id):
+    for screen in bpy.data.objects:
+        if screen.get("screen_sync_node_id") == node_id:
+            return screen
+    return None
+
+
+def _assert_close(actual, expected):
+    if abs(actual - expected) > 0.00001:
+        raise AssertionError(f"Expected {expected}, received {actual}")
+
+
+def _assert_raises(action, error_type, message):
+    try:
+        action()
+    except error_type as error:
+        if message not in str(error):
+            raise AssertionError(
+                f"Expected error containing {message!r}, received {error!r}"
+            ) from error
+    else:
+        raise AssertionError(f"Expected {error_type.__name__} containing {message!r}")
+
+
+def _inventory():
+    return {
+        "objects": {datablock.as_pointer() for datablock in bpy.data.objects},
+        "meshes": {datablock.as_pointer() for datablock in bpy.data.meshes},
+        "materials": {datablock.as_pointer() for datablock in bpy.data.materials},
+        "images": {datablock.as_pointer() for datablock in bpy.data.images},
+    }
+
+
+def _resource_inventory():
+    return {
+        "objects": {datablock.as_pointer() for datablock in bpy.data.objects},
+        "meshes": {datablock.as_pointer() for datablock in bpy.data.meshes},
+        "materials": {datablock.as_pointer() for datablock in bpy.data.materials},
+        "node_groups": {datablock.as_pointer() for datablock in bpy.data.node_groups},
+        "images": {datablock.as_pointer() for datablock in bpy.data.images},
+        "collections": {datablock.as_pointer() for datablock in bpy.data.collections},
+    }
+
+
+def _assert_blank_start_initializes_template():
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    import figma_screen_sync as addon
+
+    addon.register()
+    try:
+        missing_layout = _PanelLayout()
+        addon.SCREEN_SYNC_PT_main.draw(
+            SimpleNamespace(layout=missing_layout),
+            bpy.context,
+        )
+        if addon.SCREEN_SYNC_OT_restore_template.poll(bpy.context):
+            raise AssertionError("Restore was available with no template source")
+        if ("operator", "screen_sync.restore_template") in missing_layout.operations:
+            raise AssertionError("Panel showed restore with no template source")
+
+        start_result = bpy.ops.screen_sync.start_bridge()
+        if start_result != {"FINISHED"}:
+            raise AssertionError(
+                f"Blank-file start did not finish: {start_result}"
+            )
+        if bpy.data.objects.get(SOURCE_OBJECT_NAME) is None:
+            raise AssertionError("Blank-file start did not initialize the template")
+        if addon.SCREEN_SYNC_OT_restore_template.poll(bpy.context):
+            raise AssertionError("Restore was available for a valid template")
+
+        stop_result = bpy.ops.screen_sync.stop_bridge()
+        if stop_result != {"FINISHED"}:
+            raise AssertionError(f"Blank-file stop did not finish: {stop_result}")
+        if addon.is_bridge_running():
+            raise AssertionError("Blank-file stop did not stop the bridge")
+
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        import_result = bpy.ops.screen_sync.import_image(filepath=str(IMAGE_FIXTURE))
+        if import_result != {"FINISHED"}:
+            raise AssertionError(
+                f"Blank-file import did not finish: {import_result}"
+            )
+        source_object = bpy.data.objects.get(SOURCE_OBJECT_NAME)
+        imported_screen = bpy.context.view_layer.objects.active
+        resource_collection = bpy.data.collections.get(RESOURCE_COLLECTION_NAME)
+        if source_object is None or resource_collection is None:
+            raise AssertionError("Blank-file import did not initialize the template")
+        if resource_collection.objects.get(SOURCE_OBJECT_NAME) is not source_object:
+            raise AssertionError("Blank-file import misplaced the template source")
+        if imported_screen is None or imported_screen is source_object:
+            raise AssertionError("Blank-file import did not create a generated screen")
+        if resource_collection.objects.get(imported_screen.name) is imported_screen:
+            raise AssertionError(
+                "Blank-file import placed the generated screen with template resources"
+            )
+        if not imported_screen.users_collection:
+            raise AssertionError("Blank-file import did not place the generated screen")
+
+        source_modifier = source_object.modifiers["ScreenCreation"]
+        source_node_group = source_modifier.node_group
+        source_modifier.node_group = None
+        try:
+            scene = bpy.context.scene
+            scene.screen_sync_connection_status = "Disconnected"
+            scene.screen_sync_last_message = "Template source is incompatible"
+            if not addon.SCREEN_SYNC_OT_restore_template.poll(bpy.context):
+                raise AssertionError("Restore was unavailable for an incompatible template")
+
+            incompatible_layout = _PanelLayout()
+            addon.SCREEN_SYNC_PT_main.draw(
+                SimpleNamespace(layout=incompatible_layout),
+                bpy.context,
+            )
+            restore_operation = ("operator", "screen_sync.restore_template")
+            if restore_operation not in incompatible_layout.operations:
+                raise AssertionError("Panel did not show restore for incompatible template")
+            if incompatible_layout.operations.index(restore_operation) < (
+                incompatible_layout.operations.index(
+                    ("label", "Template source is incompatible")
+                )
+            ):
+                raise AssertionError("Panel showed restore before the template error")
+
+            scene.screen_sync_connection_status = "Waiting for Figma"
+            connected_layout = _PanelLayout()
+            addon.SCREEN_SYNC_PT_main.draw(
+                SimpleNamespace(layout=connected_layout),
+                bpy.context,
+            )
+            if restore_operation in connected_layout.operations:
+                raise AssertionError("Panel showed restore while connected")
+        finally:
+            source_modifier.node_group = source_node_group
+    finally:
+        addon.unregister()
+
+
+def _assert_blank_import_initializes_template():
+    import figma_screen_sync as addon
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    addon.register()
+    try:
+        if bpy.data.objects.get(SOURCE_OBJECT_NAME) is not None:
+            raise AssertionError("Blank-file fixture already has a template source")
+
+        import_result = bpy.ops.screen_sync.import_image(filepath=str(IMAGE_FIXTURE))
+        if import_result != {"FINISHED"}:
+            raise AssertionError(
+                f"Blank-file image import did not finish: {import_result}"
+            )
+        source_object = bpy.data.objects.get(SOURCE_OBJECT_NAME)
+        imported_screen = bpy.context.view_layer.objects.active
+        resource_collection = bpy.data.collections.get(RESOURCE_COLLECTION_NAME)
+        if source_object is None or resource_collection is None:
+            raise AssertionError("Blank-file image import did not initialize resources")
+        if (
+            imported_screen is None
+            or imported_screen is source_object
+            or imported_screen.get("screen_sync_source_kind") != "local"
+        ):
+            raise AssertionError("Blank-file image import did not create a local screen")
+        if resource_collection.objects.get(imported_screen.name) is imported_screen:
+            raise AssertionError("Generated screen was placed in template resources")
+    finally:
+        addon.unregister()
+
+
+def _assert_template_resource_blank_initialization():
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        RESOURCE_LIBRARY_FILENAME,
+        SOURCE_OBJECT_NAME,
+        TEMPLATE_VERSION,
+    )
+    from figma_screen_sync.screen_service import ScreenSyncError, validate_source_contract
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    _assert_raises(
+        validate_source_contract,
+        ScreenSyncError,
+        SOURCE_OBJECT_NAME,
+    )
+    inventory_before = _resource_inventory()
+
+    from figma_screen_sync.template_resources import (
+        ensure_template_resources,
+        resource_library_path,
+    )
+
+    expected_library_path = (
+        ADDON_ROOT
+        / "figma_screen_sync"
+        / "resources"
+        / RESOURCE_LIBRARY_FILENAME
+    ).resolve()
+    if resource_library_path() != expected_library_path:
+        raise AssertionError("Template resource service returned the wrong library path")
+    if not resource_library_path().is_file():
+        raise AssertionError("Bundled template library does not exist")
+
+    contract = ensure_template_resources()
+    source_object = bpy.data.objects.get(SOURCE_OBJECT_NAME)
+    resource_collection = bpy.data.collections.get(RESOURCE_COLLECTION_NAME)
+    if contract.source_object is not source_object:
+        raise AssertionError("Initialization returned the wrong source object")
+    if resource_collection is None:
+        raise AssertionError("Initialization did not append the resource collection")
+    if bpy.context.scene.collection.children.get(RESOURCE_COLLECTION_NAME) is not resource_collection:
+        raise AssertionError("Resource collection is not linked to the active scene")
+    if resource_collection.objects.get(SOURCE_OBJECT_NAME) is not source_object:
+        raise AssertionError("Template object is not in the resource collection")
+    layer_collection = bpy.context.view_layer.layer_collection.children.get(
+        RESOURCE_COLLECTION_NAME
+    )
+    if (
+        resource_collection.hide_viewport
+        or resource_collection.hide_render
+        or layer_collection is None
+        or layer_collection.exclude
+        or layer_collection.hide_viewport
+    ):
+        raise AssertionError("Resource collection is hidden in the Outliner")
+    if not source_object.hide_viewport or not source_object.hide_render:
+        raise AssertionError("Template object must be hidden in viewport and render")
+    if source_object.get("screen_sync_template_version") != TEMPLATE_VERSION:
+        raise AssertionError("Template object has the wrong version metadata")
+    if resource_collection.get("screen_sync_template_version") != TEMPLATE_VERSION:
+        raise AssertionError("Resource collection has the wrong version metadata")
+
+    inventory_after_first = _resource_inventory()
+    for inventory_name, pointers_before in inventory_before.items():
+        datablocks = getattr(bpy.data, inventory_name)
+        appended = [
+            datablock
+            for datablock in datablocks
+            if datablock.as_pointer() not in pointers_before
+        ]
+        if any(datablock.library is not None for datablock in appended):
+            raise AssertionError(
+                f"Initialization left linked {inventory_name} datablocks"
+            )
+
+    repeated_contract = ensure_template_resources()
+    if repeated_contract.source_object is not source_object:
+        raise AssertionError("Repeated initialization replaced the template object")
+    if _resource_inventory() != inventory_after_first:
+        raise AssertionError("Repeated initialization changed datablock inventories")
+
+
+def _bundled_resource_names(library_path):
+    with bpy.data.libraries.load(str(library_path), link=False) as (data_from, _data_to):
+        return {
+            inventory_name: tuple(getattr(data_from, inventory_name))
+            for inventory_name in (
+                "objects",
+                "meshes",
+                "materials",
+                "node_groups",
+                "images",
+                "collections",
+            )
+        }
+
+
+def _exact_datablocks(inventory_name, canonical_name, local=None):
+    matches = [
+        datablock
+        for datablock in getattr(bpy.data, inventory_name)
+        if datablock.name == canonical_name
+    ]
+    if local is None:
+        return matches
+    return [
+        datablock
+        for datablock in matches
+        if (datablock.library is None and datablock.is_editable) is local
+    ]
+
+
+def _local_exact_datablock(inventory_name, canonical_name):
+    matches = _exact_datablocks(inventory_name, canonical_name, local=True)
+    if len(matches) != 1:
+        raise AssertionError(
+            f"Expected one local exact {inventory_name} {canonical_name!r}, "
+            f"received {len(matches)}"
+        )
+    return matches[0]
+
+
+def _link_bundled_resource_library(library_path):
+    from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
+
+    with bpy.data.libraries.load(str(library_path), link=True) as (
+        data_from,
+        data_to,
+    ):
+        if RESOURCE_COLLECTION_NAME not in data_from.collections:
+            raise AssertionError("Bundled library is missing its resource collection")
+        data_to.collections = [RESOURCE_COLLECTION_NAME]
+    linked_collection = data_to.collections[0]
+    if linked_collection is None or linked_collection.library is None:
+        raise AssertionError("Linked resource fixture did not remain linked")
+    return linked_collection
+
+
+def _layer_collection_paths(layer_collection, target_collection, path=()):
+    current_path = (*path, layer_collection)
+    matches = (
+        [current_path]
+        if layer_collection.collection is target_collection
+        else []
+    )
+    for child in layer_collection.children:
+        matches.extend(
+            _layer_collection_paths(child, target_collection, current_path)
+        )
+    return matches
+
+
+def _assert_local_canonical_graph(contract, resource_names):
+    from figma_screen_sync.constants import (
+        GEOMETRY_GROUP_NAME,
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_MATERIAL_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+
+    for inventory_name, canonical_names in resource_names.items():
+        for canonical_name in canonical_names:
+            _local_exact_datablock(inventory_name, canonical_name)
+    if contract.source_object is not _local_exact_datablock(
+        "objects",
+        SOURCE_OBJECT_NAME,
+    ):
+        raise AssertionError("Source contract did not select the local exact object")
+    if contract.source_material is not _local_exact_datablock(
+        "materials",
+        SOURCE_MATERIAL_NAME,
+    ):
+        raise AssertionError("Source contract did not select the local exact material")
+    if contract.modifier.node_group is not _local_exact_datablock(
+        "node_groups",
+        GEOMETRY_GROUP_NAME,
+    ):
+        raise AssertionError("Source contract did not select the local exact node group")
+    resource_collection = _local_exact_datablock(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+    )
+    if resource_collection.objects.get(SOURCE_OBJECT_NAME) is not contract.source_object:
+        raise AssertionError("Local source is not in the local resource collection")
+
+
+def _assert_linked_only_resources_append_local_graph():
+    from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
+    from figma_screen_sync.screen_service import validate_source_contract
+    from figma_screen_sync.template_resources import (
+        ensure_template_resources,
+        resource_library_path,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(resource_library_path())
+    linked_collection = _link_bundled_resource_library(resource_library_path())
+    linked_inventory = {
+        inventory_name: {
+            datablock.as_pointer(): datablock.name
+            for datablock in getattr(bpy.data, inventory_name)
+            if datablock.library is not None
+        }
+        for inventory_name in resource_names
+    }
+
+    contract = ensure_template_resources()
+
+    if contract.source_object.library is not None or not contract.source_object.is_editable:
+        raise AssertionError("Linked-only ensure returned a linked source")
+    _assert_local_canonical_graph(contract, resource_names)
+    if validate_source_contract().source_object is not contract.source_object:
+        raise AssertionError("Source validation did not deterministically prefer local")
+    local_collection = _local_exact_datablock(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+    )
+    if (
+        bpy.context.scene.collection.children.get(RESOURCE_COLLECTION_NAME)
+        is not local_collection
+    ):
+        raise AssertionError("Local resource collection is not linked to the scene")
+    if linked_collection.name != RESOURCE_COLLECTION_NAME:
+        raise AssertionError("Linked exact collection was renamed")
+    for inventory_name, pointer_names in linked_inventory.items():
+        current = {
+            datablock.as_pointer(): datablock.name
+            for datablock in getattr(bpy.data, inventory_name)
+            if datablock.library is not None
+        }
+        if current != pointer_names:
+            raise AssertionError(
+                f"Local append mutated linked {inventory_name} fixtures"
+            )
+
+
+def _assert_valid_fast_path_repairs_collection_visibility():
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        TEMPLATE_VERSION,
+    )
+    from figma_screen_sync.template_resources import (
+        ensure_template_resources,
+        resource_library_path,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(resource_library_path())
+    contract = ensure_template_resources()
+    source_object = contract.source_object
+    resource_collection = _local_exact_datablock(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+    )
+    source_object["screen_sync_test_customization"] = "preserve-fast-path"
+    source_object["screen_sync_template_version"] = "custom-stale-version"
+    resource_collection.pop("screen_sync_template_version", None)
+    resource_collection.hide_viewport = True
+    resource_collection.hide_render = True
+
+    scene = bpy.context.scene
+    secondary_view_layer = scene.view_layers.new("Task 2 Secondary View Layer")
+    parent_collection = bpy.data.collections.new("Task 2 Hidden Parent")
+    other_collection = bpy.data.collections.new("Task 2 Other Source Link")
+    scene.collection.children.link(parent_collection)
+    scene.collection.children.link(other_collection)
+    parent_collection.children.link(resource_collection)
+    scene.collection.children.unlink(resource_collection)
+    other_collection.objects.link(source_object)
+    resource_collection.objects.unlink(source_object)
+
+    for view_layer in (bpy.context.view_layer, secondary_view_layer):
+        paths = _layer_collection_paths(
+            view_layer.layer_collection,
+            resource_collection,
+        )
+        if len(paths) != 1:
+            raise AssertionError("Fast-path fixture has the wrong layer collection count")
+        for layer_collection in reversed(paths[0][1:]):
+            layer_collection.hide_viewport = True
+            layer_collection.exclude = True
+
+    inventory_before = _resource_inventory()
+    source_data = source_object.data
+    source_material = contract.source_material
+    source_node_group = contract.modifier.node_group
+
+    repeated_contract = ensure_template_resources()
+
+    if repeated_contract.source_object is not source_object:
+        raise AssertionError("Fast path replaced the valid customized source")
+    if source_object.data is not source_data:
+        raise AssertionError("Fast path replaced the customized source mesh")
+    if repeated_contract.source_material is not source_material:
+        raise AssertionError("Fast path replaced the customized source material")
+    if repeated_contract.modifier.node_group is not source_node_group:
+        raise AssertionError("Fast path replaced the customized node group")
+    if source_object.get("screen_sync_test_customization") != "preserve-fast-path":
+        raise AssertionError("Fast path lost customized source data")
+    if (
+        source_object.get("screen_sync_template_version")
+        != "custom-stale-version"
+    ):
+        raise AssertionError("Fast path overwrote stale informational metadata")
+    if (
+        resource_collection.get("screen_sync_template_version")
+        != TEMPLATE_VERSION
+    ):
+        raise AssertionError("Fast path did not fill missing collection metadata")
+    if _resource_inventory() != inventory_before:
+        raise AssertionError("Fast path changed datablock inventories")
+    if resource_collection.hide_viewport or resource_collection.hide_render:
+        raise AssertionError("Fast path did not clear collection hide flags")
+    if (
+        scene.collection.children.get(RESOURCE_COLLECTION_NAME)
+        is not resource_collection
+    ):
+        raise AssertionError("Fast path did not relink the exact collection")
+    if resource_collection.objects.get(source_object.name) is not source_object:
+        raise AssertionError("Fast path did not relink source to resource collection")
+    if other_collection.objects.get(source_object.name) is not source_object:
+        raise AssertionError("Fast path removed another user collection link")
+    for view_layer in scene.view_layers:
+        paths = _layer_collection_paths(
+            view_layer.layer_collection,
+            resource_collection,
+        )
+        if not paths:
+            raise AssertionError("Resource collection is absent from a view layer")
+        if any(
+            layer_collection.exclude or layer_collection.hide_viewport
+            for path in paths
+            for layer_collection in path
+            if layer_collection.collection is resource_collection
+        ):
+            raise AssertionError("Resource layer collection remains hidden or excluded")
+        if source_object.visible_get(view_layer=view_layer):
+            raise AssertionError("Hidden template source became viewport-visible")
+    _assert_local_canonical_graph(repeated_contract, resource_names)
+
+
+def _assert_valid_fast_path_recreates_missing_collection():
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        TEMPLATE_VERSION,
+    )
+    from figma_screen_sync.template_resources import ensure_template_resources
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    contract = ensure_template_resources()
+    source_object = contract.source_object
+    resource_collection = _local_exact_datablock(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+    )
+    other_collection = bpy.data.collections.new("Task 2 Preserved Source Link")
+    bpy.context.scene.collection.children.link(other_collection)
+    other_collection.objects.link(source_object)
+    bpy.data.collections.remove(resource_collection, do_unlink=True)
+    source_object.pop("screen_sync_template_version", None)
+    source_object["screen_sync_test_customization"] = "preserve-missing-collection"
+    inventory_before = _resource_inventory()
+
+    repeated_contract = ensure_template_resources()
+
+    if repeated_contract.source_object is not source_object:
+        raise AssertionError("Missing collection repair replaced the valid source")
+    if source_object.get("screen_sync_test_customization") != (
+        "preserve-missing-collection"
+    ):
+        raise AssertionError("Missing collection repair lost customization")
+    if source_object.get("screen_sync_template_version") != TEMPLATE_VERSION:
+        raise AssertionError("Missing collection repair did not fill source metadata")
+    repaired_collection = _local_exact_datablock(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+    )
+    if repaired_collection.objects.get(source_object.name) is not source_object:
+        raise AssertionError("Missing collection repair did not link source")
+    if other_collection.objects.get(source_object.name) is not source_object:
+        raise AssertionError("Missing collection repair removed another source link")
+    inventory_after = _resource_inventory()
+    for inventory_name in inventory_before:
+        expected_delta = 1 if inventory_name == "collections" else 0
+        actual_delta = (
+            len(inventory_after[inventory_name]) - len(inventory_before[inventory_name])
+        )
+        if actual_delta != expected_delta:
+            raise AssertionError(
+                f"Missing collection repair changed {inventory_name} by {actual_delta}"
+            )
+
+
+def _linked_exact_datablock(inventory_name, canonical_name):
+    matches = [
+        datablock
+        for datablock in _exact_datablocks(
+            inventory_name,
+            canonical_name,
+            local=False,
+        )
+        if datablock.library is not None
+    ]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"Expected one linked exact {inventory_name} {canonical_name!r}, "
+            f"received {len(matches)}"
+        )
+    return matches[0]
+
+
+def _inject_linked_transitive_dependency(contract, dependency_kind):
+    if dependency_kind == "nested-group":
+        bevel_material = (
+            contract.modifier.properties.inputs.Socket_14.value
+        )
+        wave_group_node = next(
+            (
+                node
+                for node in bevel_material.node_tree.nodes
+                if getattr(getattr(node, "node_tree", None), "name", None)
+                == "wave glass"
+                and node.node_tree.library is None
+            ),
+            None,
+        )
+        if wave_group_node is None:
+            raise AssertionError("Fixture cannot find the local wave glass group")
+        nested_group_node = next(
+            (
+                node
+                for node in wave_group_node.node_tree.nodes
+                if getattr(getattr(node, "node_tree", None), "name", None)
+                == "COORD DETECT.064"
+                and node.node_tree.library is None
+            ),
+            None,
+        )
+        if nested_group_node is None:
+            raise AssertionError(
+                "Fixture cannot find the recursively nested local group"
+            )
+        local_dependency = nested_group_node.node_tree
+        linked_dependency = _linked_exact_datablock(
+            "node_groups",
+            "COORD DETECT.064",
+        )
+        nested_group_node.node_tree = linked_dependency
+        return nested_group_node, "node_tree", local_dependency, linked_dependency
+    if dependency_kind == "nested-image":
+        crt_group_node = next(
+            (
+                node
+                for node in contract.source_material.node_tree.nodes
+                if getattr(getattr(node, "node_tree", None), "name", None)
+                == "CRT/LCD Shader"
+                and node.node_tree.library is None
+            ),
+            None,
+        )
+        if crt_group_node is None:
+            raise AssertionError("Fixture cannot find the local CRT/LCD group")
+        image_node = next(
+            (
+                node
+                for node in crt_group_node.node_tree.nodes
+                if getattr(getattr(node, "image", None), "name", None)
+                == "pixel_LCD.png"
+                and node.image.library is None
+            ),
+            None,
+        )
+        if image_node is None:
+            raise AssertionError("Fixture cannot find the nested local image")
+        local_dependency = image_node.image
+        linked_dependency = _linked_exact_datablock(
+            "images",
+            "pixel_LCD.png",
+        )
+        image_node.image = linked_dependency
+        return image_node, "image", local_dependency, linked_dependency
+    raise AssertionError(f"Unknown transitive dependency: {dependency_kind}")
+
+
+def _assert_fast_path_rejects_linked_transitive_dependency(
+    dependency_kind,
+):
+    from figma_screen_sync.screen_service import ScreenSyncError
+    from figma_screen_sync.template_resources import ensure_template_resources
+    from figma_screen_sync.template_resources import resource_library_path
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    contract = ensure_template_resources()
+    linked_collection = _link_bundled_resource_library(resource_library_path())
+    linked_scene = bpy.data.scenes.new(
+        f"Task 2 Fast Linked {dependency_kind}"
+    )
+    linked_scene.collection.children.link(linked_collection)
+    owner, attribute_name, local_dependency, linked_dependency = (
+        _inject_linked_transitive_dependency(contract, dependency_kind)
+    )
+    inventory_before = _resource_inventory()
+
+    _assert_raises(
+        ensure_template_resources,
+        ScreenSyncError,
+        "local editable graph",
+    )
+
+    if getattr(owner, attribute_name) is not linked_dependency:
+        raise AssertionError(
+            f"Fast-path refusal changed the linked {dependency_kind}"
+        )
+    if linked_dependency.library is None:
+        raise AssertionError(
+            f"Fast-path fixture lost linked {dependency_kind} locality"
+        )
+    local_matches = _exact_datablocks(
+        "node_groups" if dependency_kind == "nested-group" else "images",
+        local_dependency.name,
+        local=True,
+    )
+    if local_matches != [local_dependency]:
+        raise AssertionError(
+            f"Fast-path fixture lacks the unused local {dependency_kind}"
+        )
+    if _resource_inventory() != inventory_before:
+        raise AssertionError(
+            f"Fast-path linked {dependency_kind} refusal changed inventories"
+        )
+
+
+def _assert_append_rejects_linked_transitive_dependency(
+    dependency_kind,
+):
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.constants import SOURCE_OBJECT_NAME
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    linked_collection = _link_bundled_resource_library(
+        template_resources.resource_library_path()
+    )
+    linked_scene = bpy.data.scenes.new(
+        f"Task 2 Append Linked {dependency_kind}"
+    )
+    linked_scene.collection.children.link(linked_collection)
+    inventory_before = _resource_inventory()
+    linked_state_before = {
+        inventory_name: {
+            datablock.as_pointer(): datablock.name
+            for datablock in getattr(bpy.data, inventory_name)
+            if datablock.library is not None
+        }
+        for inventory_name in (
+            "objects",
+            "meshes",
+            "materials",
+            "node_groups",
+            "images",
+            "collections",
+        )
+    }
+    original_configure = template_resources._configure_template
+    injection_count = {"value": 0}
+
+    def configure_with_linked_dependency(resource_collection):
+        original_configure(resource_collection)
+        contract = template_resources.validate_source_contract()
+        _inject_linked_transitive_dependency(contract, dependency_kind)
+        injection_count["value"] += 1
+
+    template_resources._configure_template = (
+        configure_with_linked_dependency
+    )
+    try:
+        _assert_raises(
+            template_resources.ensure_template_resources,
+            ScreenSyncError,
+            "local editable graph",
+        )
+    finally:
+        template_resources._configure_template = original_configure
+
+    if injection_count["value"] != 1:
+        raise AssertionError(
+            f"Append did not inject one linked {dependency_kind}"
+        )
+    if _resource_inventory() != inventory_before:
+        raise AssertionError(
+            f"Append linked {dependency_kind} failure changed inventories"
+        )
+    if template_resources._local_exact_datablock(
+        "objects",
+        SOURCE_OBJECT_NAME,
+    ) is not None:
+        raise AssertionError(
+            f"Append linked {dependency_kind} failure left a local source"
+        )
+    for inventory_name, expected in linked_state_before.items():
+        current = {
+            datablock.as_pointer(): datablock.name
+            for datablock in getattr(bpy.data, inventory_name)
+            if datablock.library is not None
+        }
+        if current != expected:
+            raise AssertionError(
+                f"Append failure changed linked {inventory_name}"
+            )
+
+
+def _assert_unrelated_backup_graph_does_not_invalidate_source():
+    from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
+    from figma_screen_sync.template_resources import (
+        ensure_template_resources,
+        resource_library_path,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    contract = ensure_template_resources()
+    resource_collection = _local_exact_datablock(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+    )
+    linked_collection = _link_bundled_resource_library(
+        resource_library_path()
+    )
+    linked_scene = bpy.data.scenes.new("Task 2 Unrelated Linked Backup")
+    linked_scene.collection.children.link(linked_collection)
+    linked_image = _linked_exact_datablock("images", "pixel_LCD.png")
+
+    backup_mesh = bpy.data.meshes.new("Task 2 Unrelated Backup Mesh")
+    backup_material = bpy.data.materials.new(
+        "Task 2 Unrelated Backup Material"
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        backup_material.use_nodes = True
+    backup_image_node = backup_material.node_tree.nodes.new(
+        "ShaderNodeTexImage"
+    )
+    backup_image_node.image = linked_image
+    backup_mesh.materials.append(backup_material)
+    backup_object = bpy.data.objects.new(
+        "Task 2 Unrelated Backup Object",
+        backup_mesh,
+    )
+    resource_collection.objects.link(backup_object)
+    inventory_before = _resource_inventory()
+
+    repeated_contract = ensure_template_resources()
+
+    if repeated_contract.source_object is not contract.source_object:
+        raise AssertionError("Unrelated backup graph replaced the valid source")
+    if backup_image_node.image is not linked_image:
+        raise AssertionError("Unrelated backup graph was mutated")
+    if _resource_inventory() != inventory_before:
+        raise AssertionError("Unrelated backup graph changed inventories")
+
+
+def _assert_noncanonical_local_graph_preserved():
+    from figma_screen_sync.template_resources import ensure_template_resources
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    contract = ensure_template_resources()
+    source_object = contract.source_object
+    canonical_mesh = source_object.data
+    customized_mesh = bpy.data.meshes.new("Task 2 Noncanonical Source Mesh")
+    source_object.data = customized_mesh
+    inventory_before = _resource_inventory()
+
+    repeated_contract = ensure_template_resources()
+
+    if repeated_contract.source_object is not source_object:
+        raise AssertionError("Noncanonical local graph replaced the source")
+    if source_object.data is not customized_mesh:
+        raise AssertionError("Noncanonical local graph replaced the custom mesh")
+    if canonical_mesh.name != "Plane":
+        raise AssertionError("Noncanonical local graph renamed the unused mesh")
+    if _resource_inventory() != inventory_before:
+        raise AssertionError("Noncanonical local graph changed inventories")
+
+
+def _create_canonical_dependency_conflicts(resource_names):
+    def create_node_group(name):
+        node_tree_type = (
+            "GeometryNodeTree"
+            if name == "ScreenCreator"
+            else "ShaderNodeTree"
+        )
+        node_group = bpy.data.node_groups.new(name, node_tree_type)
+        if node_tree_type == "GeometryNodeTree":
+            node_group.interface.new_socket(
+                name="Geometry",
+                in_out="OUTPUT",
+                socket_type="NodeSocketGeometry",
+            )
+            node_group.nodes.new("NodeGroupOutput")
+        return node_group
+
+    factories = {
+        "meshes": bpy.data.meshes.new,
+        "materials": bpy.data.materials.new,
+        "node_groups": create_node_group,
+        "images": lambda name: bpy.data.images.new(name, width=1, height=1),
+    }
+    conflicts = {}
+    for inventory_name, factory in factories.items():
+        conflicts[inventory_name] = {}
+        for canonical_name in resource_names[inventory_name]:
+            if _exact_datablocks(
+                inventory_name,
+                canonical_name,
+                local=True,
+            ):
+                raise AssertionError(
+                    f"Unexpected local {inventory_name} conflict: {canonical_name}"
+                )
+            conflicting_datablock = factory(canonical_name)
+            if (
+                conflicting_datablock.name != canonical_name
+                or conflicting_datablock.library is not None
+                or not conflicting_datablock.is_editable
+            ):
+                raise AssertionError(
+                    f"Failed to create local exact {inventory_name}: {canonical_name}"
+                )
+            conflicts[inventory_name][canonical_name] = conflicting_datablock
+    return conflicts
+
+
+def _assert_backup_name(datablock, canonical_name):
+    prefix = f"{canonical_name}__ScreenSyncBackup_"
+    if not datablock.name.startswith(prefix) or datablock.name == prefix:
+        raise AssertionError(
+            f"Expected timestamp backup for {canonical_name}, received {datablock.name}"
+        )
+
+
+def _assert_valid_customized_template_preserved():
+    from figma_screen_sync.template_resources import ensure_template_resources
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    source_object = ensure_template_resources().source_object
+    source_object["screen_sync_test_customization"] = "preserve-me"
+    inventory_before = _resource_inventory()
+
+    repeated_contract = ensure_template_resources()
+
+    if repeated_contract.source_object is not source_object:
+        raise AssertionError("Valid customized template was replaced")
+    if source_object.get("screen_sync_test_customization") != "preserve-me":
+        raise AssertionError("Valid customized template property was not preserved")
+    if _resource_inventory() != inventory_before:
+        raise AssertionError("Valid customized template changed inventories")
+
+
+def _assert_incompatible_exact_template_refused():
+    from figma_screen_sync.constants import SOURCE_OBJECT_NAME
+    from figma_screen_sync.screen_service import ScreenSyncError
+    from figma_screen_sync.template_resources import (
+        ensure_template_resources,
+        resource_library_path,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(resource_library_path())
+    conflicts = _create_canonical_dependency_conflicts(resource_names)
+    incompatible_mesh = bpy.data.meshes.new("Incompatible Template Mesh")
+    incompatible_object = bpy.data.objects.new(SOURCE_OBJECT_NAME, incompatible_mesh)
+    bpy.context.scene.collection.objects.link(incompatible_object)
+    incompatible_object["screen_sync_test_customization"] = "keep-incompatible"
+    inventory_before = _resource_inventory()
+
+    try:
+        ensure_template_resources()
+    except ScreenSyncError as error:
+        if not str(error).endswith("Use Restore Bundled Template."):
+            raise AssertionError(
+                f"Incompatible template error did not require restore: {error}"
+            ) from error
+    else:
+        raise AssertionError("Incompatible exact template was not refused")
+
+    if bpy.data.objects.get(SOURCE_OBJECT_NAME) is not incompatible_object:
+        raise AssertionError("Incompatible exact template was renamed or replaced")
+    if incompatible_object.get("screen_sync_test_customization") != "keep-incompatible":
+        raise AssertionError("Incompatible exact template was mutated")
+    if _resource_inventory() != inventory_before:
+        raise AssertionError("Incompatible exact template changed inventories")
+    for inventory_name, canonical_conflicts in conflicts.items():
+        datablocks = getattr(bpy.data, inventory_name)
+        for canonical_name, conflicting_datablock in canonical_conflicts.items():
+            if datablocks.get(canonical_name) is not conflicting_datablock:
+                raise AssertionError(
+                    f"Incompatible refusal renamed {inventory_name}: "
+                    f"{canonical_name}"
+                )
+
+
+def _assert_exact_collection_reuse_with_canonical_conflicts():
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+    from figma_screen_sync.template_resources import (
+        ensure_template_resources,
+        resource_library_path,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(resource_library_path())
+    resource_collection = bpy.data.collections.new(RESOURCE_COLLECTION_NAME)
+    resource_collection["screen_sync_test_reuse"] = "keep-collection"
+    resource_collection.hide_viewport = True
+    resource_collection.hide_render = True
+    conflicts = _create_canonical_dependency_conflicts(resource_names)
+    inventory_before = _resource_inventory()
+
+    contract = ensure_template_resources()
+
+    if bpy.data.collections.get(RESOURCE_COLLECTION_NAME) is not resource_collection:
+        raise AssertionError("Initialization replaced the exact resource collection")
+    if resource_collection.get("screen_sync_test_reuse") != "keep-collection":
+        raise AssertionError("Initialization mutated the reused collection")
+    if (
+        bpy.context.scene.collection.children.get(RESOURCE_COLLECTION_NAME)
+        is not resource_collection
+    ):
+        raise AssertionError("Reused resource collection was not linked to the scene")
+    if resource_collection.objects.get(SOURCE_OBJECT_NAME) is not contract.source_object:
+        raise AssertionError("Fresh template was not moved into the reused collection")
+    if bpy.data.collections.get(f"{RESOURCE_COLLECTION_NAME}.001") is not None:
+        raise AssertionError("Initialization leaked a suffixed resource collection")
+    if resource_collection.hide_viewport or resource_collection.hide_render:
+        raise AssertionError("Reused resource collection was not made visible")
+
+    for inventory_name, canonical_conflicts in conflicts.items():
+        datablocks = getattr(bpy.data, inventory_name)
+        for canonical_name, conflicting_datablock in canonical_conflicts.items():
+            _assert_backup_name(conflicting_datablock, canonical_name)
+            if not conflicting_datablock.use_fake_user:
+                raise AssertionError(
+                    f"Successful ensure backup lacks fake user: "
+                    f"{inventory_name} {conflicting_datablock.name}"
+                )
+            canonical_datablock = datablocks.get(canonical_name)
+            if canonical_datablock is None or canonical_datablock is conflicting_datablock:
+                raise AssertionError(
+                    f"Fresh template did not claim canonical {inventory_name} name: "
+                    f"{canonical_name}"
+                )
+            if canonical_datablock.library is not None:
+                raise AssertionError(
+                    f"Fresh canonical {inventory_name} is still library-linked: "
+                    f"{canonical_name}"
+                )
+
+    inventory_after = _resource_inventory()
+    expected_deltas = {
+        "objects": len(resource_names["objects"]),
+        "meshes": len(resource_names["meshes"]),
+        "materials": len(resource_names["materials"]),
+        "node_groups": len(resource_names["node_groups"]),
+        "images": len(resource_names["images"]),
+        "collections": 0,
+    }
+    for inventory_name, expected_delta in expected_deltas.items():
+        actual_delta = (
+            len(inventory_after[inventory_name]) - len(inventory_before[inventory_name])
+        )
+        if actual_delta != expected_delta:
+            raise AssertionError(
+                f"Unexpected {inventory_name} inventory delta: "
+                f"expected {expected_delta}, received {actual_delta}"
+            )
+
+
+def _assert_failed_ensure_rolls_back_canonical_conflicts():
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(
+        template_resources.resource_library_path()
+    )
+    resource_collection = bpy.data.collections.new(RESOURCE_COLLECTION_NAME)
+    resource_collection["screen_sync_test_rollback"] = "keep-collection"
+    resource_collection["screen_sync_template_version"] = "preexisting-version"
+    resource_collection.hide_viewport = True
+    resource_collection.hide_render = True
+    conflicts = _create_canonical_dependency_conflicts(resource_names)
+    inventory_before = _resource_inventory()
+    original_validate_source_contract = template_resources.validate_source_contract
+
+    def fail_after_append():
+        if bpy.data.objects.get(SOURCE_OBJECT_NAME) is not None:
+            raise ScreenSyncError("controlled template validation failure")
+        return original_validate_source_contract()
+
+    template_resources.validate_source_contract = fail_after_append
+    try:
+        _assert_raises(
+            template_resources.ensure_template_resources,
+            ScreenSyncError,
+            "controlled template validation failure",
+        )
+    finally:
+        template_resources.validate_source_contract = original_validate_source_contract
+
+    if _resource_inventory() != inventory_before:
+        raise AssertionError("Failed initialization changed datablock inventories")
+    if bpy.data.collections.get(RESOURCE_COLLECTION_NAME) is not resource_collection:
+        raise AssertionError("Failed initialization replaced the resource collection")
+    if list(resource_collection.objects):
+        raise AssertionError("Failed initialization left objects in reused collection")
+    if resource_collection.get("screen_sync_test_rollback") != "keep-collection":
+        raise AssertionError("Failed initialization mutated the resource collection")
+    if resource_collection.get("screen_sync_template_version") != "preexisting-version":
+        raise AssertionError("Failed initialization changed collection version metadata")
+    if not resource_collection.hide_viewport or not resource_collection.hide_render:
+        raise AssertionError("Failed initialization changed collection visibility")
+    if bpy.context.scene.collection.children.get(RESOURCE_COLLECTION_NAME) is not None:
+        raise AssertionError("Failed initialization linked the reused collection")
+    for inventory_name, canonical_conflicts in conflicts.items():
+        datablocks = getattr(bpy.data, inventory_name)
+        for canonical_name, conflicting_datablock in canonical_conflicts.items():
+            if datablocks.get(canonical_name) is not conflicting_datablock:
+                raise AssertionError(
+                    f"Failed initialization did not restore {inventory_name} name: "
+                    f"{canonical_name}"
+                )
+
+
+def _assert_template_resource_ensure_edge_cases():
+    _assert_linked_only_resources_append_local_graph()
+    _assert_valid_fast_path_repairs_collection_visibility()
+    _assert_valid_fast_path_recreates_missing_collection()
+    _assert_fast_path_rejects_linked_transitive_dependency("nested-group")
+    _assert_fast_path_rejects_linked_transitive_dependency("nested-image")
+    _assert_append_rejects_linked_transitive_dependency("nested-group")
+    _assert_append_rejects_linked_transitive_dependency("nested-image")
+    _assert_unrelated_backup_graph_does_not_invalidate_source()
+    _assert_noncanonical_local_graph_preserved()
+    _assert_valid_customized_template_preserved()
+    _assert_incompatible_exact_template_refused()
+    _assert_mid_scan_failure_restores_local_names_with_linked_ids()
+    _assert_exact_collection_reuse_with_canonical_conflicts()
+    _assert_failed_ensure_rolls_back_canonical_conflicts()
+    _assert_valid_repair_failure_matrix()
+    _assert_transaction_failure_matrix()
+
+
+def _assert_mid_scan_failure_restores_local_names_with_linked_ids():
+    import figma_screen_sync.template_resources as template_resources
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(
+        template_resources.resource_library_path()
+    )
+    _link_bundled_resource_library(template_resources.resource_library_path())
+    conflicts = _create_canonical_dependency_conflicts(resource_names)
+    inventory_before = _resource_inventory()
+    original_exact_datablocks = template_resources._exact_datablocks
+
+    def fail_after_a_local_rename(inventory_name, canonical_name):
+        matches = original_exact_datablocks(inventory_name, canonical_name)
+        prior_rename_exists = any(
+            conflict.name != original_name
+            for conflict_group in conflicts.values()
+            for original_name, conflict in conflict_group.items()
+        )
+        if prior_rename_exists and any(
+            datablock.library is not None for datablock in matches
+        ):
+            raise RuntimeError("controlled linked conflict scan failure")
+        return matches
+
+    template_resources._exact_datablocks = fail_after_a_local_rename
+    try:
+        _assert_raises(
+            template_resources.ensure_template_resources,
+            RuntimeError,
+            "controlled linked conflict scan failure",
+        )
+    finally:
+        template_resources._exact_datablocks = original_exact_datablocks
+
+    if _resource_inventory() != inventory_before:
+        raise AssertionError("Mid-scan failure changed datablock inventories")
+    for inventory_name, conflict_group in conflicts.items():
+        for canonical_name, conflict in conflict_group.items():
+            if conflict.name != canonical_name:
+                raise AssertionError(
+                    f"Mid-scan failure leaked renamed {inventory_name}: "
+                    f"{conflict.name}"
+                )
+            if conflict.use_fake_user:
+                raise AssertionError("Failed scan fake-usered a local conflict")
+    for inventory_name, canonical_names in resource_names.items():
+        for canonical_name in canonical_names:
+            linked_matches = _exact_datablocks(
+                inventory_name,
+                canonical_name,
+                local=False,
+            )
+            if not linked_matches:
+                raise AssertionError(
+                    f"Mid-scan fixture lost linked {inventory_name}: {canonical_name}"
+                )
+
+
+def _test_collection_state(resource_collection):
+    scene = bpy.context.scene
+    return {
+        "direct_scene_link": any(
+            child is resource_collection for child in scene.collection.children
+        ),
+        "hide_viewport": resource_collection.hide_viewport,
+        "hide_render": resource_collection.hide_render,
+        "template_version": resource_collection.get(
+            "screen_sync_template_version"
+        ),
+        "objects": {
+            source_object.as_pointer()
+            for source_object in resource_collection.objects
+        },
+        "layer_states": {
+            view_layer.name: tuple(
+                sorted(
+                    (
+                        path[-1].as_pointer(),
+                        path[-1].exclude,
+                        path[-1].hide_viewport,
+                    )
+                    for path in _layer_collection_paths(
+                        view_layer.layer_collection,
+                        resource_collection,
+                    )
+                )
+            )
+            for view_layer in scene.view_layers
+        },
+    }
+
+
+def _test_id_metadata(datablock):
+    return tuple(
+        sorted(
+            (key, repr(value))
+            for key, value in datablock.items()
+        )
+    )
+
+
+def _test_object_placement_state(source_object):
+    view_layer_hidden = []
+    for view_layer in bpy.context.scene.view_layers:
+        try:
+            hidden = source_object.hide_get(view_layer=view_layer)
+        except RuntimeError:
+            hidden = "unavailable"
+        view_layer_hidden.append((view_layer.name, hidden))
+    return {
+        "collections": tuple(
+            sorted(
+                resource_collection.as_pointer()
+                for resource_collection in source_object.users_collection
+            )
+        ),
+        "hide_viewport": source_object.hide_viewport,
+        "hide_render": source_object.hide_render,
+        "metadata": _test_id_metadata(source_object),
+        "view_layer_hidden": tuple(view_layer_hidden),
+    }
+
+
+def _test_valid_repair_state(source_object, resource_collection):
+    scene = bpy.context.scene
+    return {
+        "inventory": _resource_inventory(),
+        "scene_children": tuple(
+            child.as_pointer()
+            for child in scene.collection.children
+        ),
+        "source": _test_object_placement_state(source_object),
+        "resource_pointer": (
+            resource_collection.as_pointer()
+            if resource_collection is not None
+            else None
+        ),
+        "resource": (
+            {
+                **_test_collection_state(resource_collection),
+                "metadata": _test_id_metadata(resource_collection),
+            }
+            if resource_collection is not None
+            else None
+        ),
+    }
+
+
+def _assert_valid_repair_failure_stage(stage):
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    contract = template_resources.ensure_template_resources()
+    scene = bpy.context.scene
+    scene.view_layers.new(f"Task 2 Repair {stage} View Layer")
+    source_object = contract.source_object
+    resource_collection = _local_exact_datablock(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+    )
+    other_collection = bpy.data.collections.new(
+        f"Task 2 Repair {stage} Source Origin"
+    )
+    scene.collection.children.link(other_collection)
+    other_collection.objects.link(source_object)
+    resource_collection.objects.unlink(source_object)
+    source_object.hide_viewport = False
+    source_object.hide_render = False
+    source_object.pop("screen_sync_template_version", None)
+    source_object["screen_sync_test_repair"] = f"source-{stage}"
+    for index, view_layer in enumerate(scene.view_layers):
+        source_object.hide_set(index % 2 == 0, view_layer=view_layer)
+
+    if stage == "collection-creation":
+        bpy.data.collections.remove(resource_collection, do_unlink=True)
+        resource_collection = None
+    else:
+        parent_collection = bpy.data.collections.new(
+            f"Task 2 Repair {stage} Parent"
+        )
+        scene.collection.children.link(parent_collection)
+        parent_collection.children.link(resource_collection)
+        scene.collection.children.unlink(resource_collection)
+        sentinel_object = bpy.data.objects.new(
+            f"Task 2 Repair {stage} Sentinel",
+            None,
+        )
+        resource_collection.objects.link(sentinel_object)
+        resource_collection.hide_viewport = True
+        resource_collection.hide_render = True
+        resource_collection.pop("screen_sync_template_version", None)
+        resource_collection["screen_sync_test_repair"] = (
+            f"collection-{stage}"
+        )
+        for view_layer in scene.view_layers:
+            paths = _layer_collection_paths(
+                view_layer.layer_collection,
+                resource_collection,
+            )
+            if len(paths) != 1:
+                raise AssertionError(
+                    f"{stage} repair fixture has the wrong layer path count"
+                )
+            paths[0][-1].exclude = True
+            paths[0][-1].hide_viewport = True
+
+    state_before = _test_valid_repair_state(
+        source_object,
+        resource_collection,
+    )
+    if stage == "collection-creation":
+        attribute_name = "_ensure_local_resource_collection"
+    elif stage == "object-linking":
+        attribute_name = "_link_object_to_resource_collection"
+    elif stage == "scene-linking":
+        attribute_name = "_link_collection_to_active_scene"
+    elif stage == "visibility":
+        attribute_name = "_set_placement_visibility"
+    elif stage == "metadata":
+        attribute_name = "_set_missing_placement_metadata"
+    else:
+        raise AssertionError(f"Unknown valid repair stage: {stage}")
+    original = getattr(template_resources, attribute_name)
+
+    def fail_after_mutation(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError(f"controlled repair {stage} failure")
+
+    setattr(template_resources, attribute_name, fail_after_mutation)
+    try:
+        _assert_raises(
+            template_resources.ensure_template_resources,
+            RuntimeError,
+            f"controlled repair {stage} failure",
+        )
+    finally:
+        setattr(template_resources, attribute_name, original)
+
+    current_resource_matches = _exact_datablocks(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+        local=True,
+    )
+    if stage == "collection-creation":
+        if current_resource_matches:
+            raise AssertionError(
+                "Collection-creation failure retained a new resource collection"
+            )
+        current_resource = None
+    else:
+        if current_resource_matches != [resource_collection]:
+            raise AssertionError(
+                f"{stage} failure replaced the existing resource collection"
+            )
+        current_resource = resource_collection
+    state_after = _test_valid_repair_state(
+        source_object,
+        current_resource,
+    )
+    if state_after != state_before:
+        raise AssertionError(
+            f"{stage} failure did not restore exact placement state: "
+            f"before={state_before}, after={state_after}"
+        )
+
+
+def _assert_valid_repair_failure_matrix():
+    for stage in (
+        "collection-creation",
+        "object-linking",
+        "scene-linking",
+        "visibility",
+        "metadata",
+    ):
+        _assert_valid_repair_failure_stage(stage)
+
+
+def _assert_transaction_failure_stage(stage):
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(
+        template_resources.resource_library_path()
+    )
+    linked_collection = _link_bundled_resource_library(
+        template_resources.resource_library_path()
+    )
+    linked_scene = bpy.data.scenes.new(f"Task 2 Linked Failure {stage}")
+    linked_scene.collection.children.link(linked_collection)
+
+    scene = bpy.context.scene
+    scene.view_layers.new(f"Task 2 Failure View Layer {stage}")
+    parent_collection = bpy.data.collections.new(f"Task 2 Failure Parent {stage}")
+    scene.collection.children.link(parent_collection)
+    resource_collection = bpy.data.collections.new(RESOURCE_COLLECTION_NAME)
+    parent_collection.children.link(resource_collection)
+    resource_collection["screen_sync_test_failure_stage"] = stage
+    resource_collection["screen_sync_template_version"] = "failure-version"
+    resource_collection.hide_viewport = True
+    resource_collection.hide_render = True
+    sentinel_object = bpy.data.objects.new(f"Task 2 Sentinel {stage}", None)
+    resource_collection.objects.link(sentinel_object)
+    for view_layer in scene.view_layers:
+        paths = _layer_collection_paths(
+            view_layer.layer_collection,
+            resource_collection,
+        )
+        if len(paths) != 1:
+            raise AssertionError("Failure fixture has wrong layer collection count")
+        paths[0][-1].hide_viewport = True
+        paths[0][-1].exclude = True
+
+    conflicts = _create_canonical_dependency_conflicts(resource_names)
+    next(iter(conflicts["meshes"].values())).use_fake_user = True
+    inventory_before = _resource_inventory()
+    collection_state_before = _test_collection_state(resource_collection)
+    conflict_state_before = {
+        inventory_name: {
+            canonical_name: (
+                conflict.as_pointer(),
+                conflict.name,
+                conflict.use_fake_user,
+            )
+            for canonical_name, conflict in conflict_group.items()
+        }
+        for inventory_name, conflict_group in conflicts.items()
+    }
+    linked_state_before = {
+        inventory_name: {
+            datablock.as_pointer(): datablock.name
+            for datablock in getattr(bpy.data, inventory_name)
+            if datablock.library is not None
+        }
+        for inventory_name in resource_names
+    }
+
+    restored_attributes = []
+    cleanup_injections = {"count": 0}
+
+    def patch_attribute(name, replacement):
+        original = getattr(template_resources, name, None)
+        restored_attributes.append((name, original))
+        setattr(template_resources, name, replacement)
+        return original
+
+    if stage == "library-load-exit":
+        def failing_library_load(path, link=False):
+            wrapped = bpy.data.libraries.load(path, link=link)
+
+            class FailingLoadContext:
+                def __enter__(self):
+                    return wrapped.__enter__()
+
+                def __exit__(self, error_type, error, traceback):
+                    result = wrapped.__exit__(error_type, error, traceback)
+                    if error_type is None:
+                        raise RuntimeError(
+                            "controlled library load exit failure"
+                        )
+                    return result
+
+            return FailingLoadContext()
+
+        patch_attribute("_load_resource_library", failing_library_load)
+        expected_message = "controlled library load exit failure"
+    elif stage == "adoption":
+        original_adopt = template_resources._adopt_resource_collection
+
+        def fail_after_adoption(*args):
+            original_adopt(*args)
+            raise RuntimeError("controlled collection adoption failure")
+
+        patch_attribute("_adopt_resource_collection", fail_after_adoption)
+        expected_message = "controlled collection adoption failure"
+    elif stage == "linking":
+        original_link = template_resources._link_resource_collection
+
+        def fail_after_link(resource):
+            original_link(resource)
+            raise RuntimeError("controlled collection linking failure")
+
+        patch_attribute("_link_resource_collection", fail_after_link)
+        expected_message = "controlled collection linking failure"
+    elif stage == "configuration":
+        original_configure = template_resources._configure_template
+
+        def fail_after_configuration(resource):
+            original_configure(resource)
+            raise RuntimeError("controlled template configuration failure")
+
+        patch_attribute("_configure_template", fail_after_configuration)
+        expected_message = "controlled template configuration failure"
+    elif stage == "validation":
+        original_validate = template_resources.validate_source_contract
+
+        def fail_fresh_validation():
+            if template_resources._local_exact_datablock(
+                "objects",
+                SOURCE_OBJECT_NAME,
+            ) is not None:
+                raise ScreenSyncError("controlled final validation failure")
+            return original_validate()
+
+        patch_attribute("validate_source_contract", fail_fresh_validation)
+        expected_message = "controlled final validation failure"
+    elif stage == "cleanup":
+        original_configure = template_resources._configure_template
+
+        def fail_for_cleanup(resource):
+            original_configure(resource)
+            raise RuntimeError("controlled cleanup primary failure")
+
+        patch_attribute("_configure_template", fail_for_cleanup)
+        original_remove = getattr(
+            template_resources,
+            "_remove_datablock",
+            None,
+        )
+
+        def fail_first_cleanup_remove(inventory_name, datablock):
+            cleanup_injections["count"] += 1
+            if cleanup_injections["count"] == 1:
+                raise RuntimeError("controlled cleanup removal failure")
+            if original_remove is not None:
+                return original_remove(inventory_name, datablock)
+            getattr(bpy.data, inventory_name).remove(datablock, do_unlink=True)
+
+        patch_attribute("_remove_datablock", fail_first_cleanup_remove)
+        expected_message = "controlled cleanup primary failure"
+    else:
+        raise AssertionError(f"Unknown transaction failure stage: {stage}")
+
+    try:
+        _assert_raises(
+            template_resources.ensure_template_resources,
+            RuntimeError,
+            expected_message,
+        )
+    finally:
+        for attribute_name, original in reversed(restored_attributes):
+            if original is None:
+                delattr(template_resources, attribute_name)
+            else:
+                setattr(template_resources, attribute_name, original)
+
+    if stage == "cleanup" and cleanup_injections["count"] < 2:
+        raise AssertionError("Cleanup failure injection was not retried")
+    if _resource_inventory() != inventory_before:
+        raise AssertionError(f"{stage} failure changed datablock inventories")
+    if _test_collection_state(resource_collection) != collection_state_before:
+        raise AssertionError(f"{stage} failure changed collection or layer state")
+    if not any(
+        child is resource_collection for child in parent_collection.children
+    ):
+        raise AssertionError(f"{stage} failure removed the parent collection link")
+    if template_resources._local_exact_datablock(
+        "objects",
+        SOURCE_OBJECT_NAME,
+    ) is not None:
+        raise AssertionError(f"{stage} failure left a local source object")
+    for inventory_name, conflict_group in conflicts.items():
+        for canonical_name, conflict in conflict_group.items():
+            expected_pointer, expected_name, expected_fake_user = (
+                conflict_state_before[inventory_name][canonical_name]
+            )
+            if (
+                conflict.as_pointer() != expected_pointer
+                or conflict.name != expected_name
+                or conflict.use_fake_user != expected_fake_user
+            ):
+                raise AssertionError(
+                    f"{stage} failure changed {inventory_name} conflict: "
+                    f"{canonical_name}"
+                )
+    for inventory_name, pointer_names in linked_state_before.items():
+        current_linked_state = {
+            datablock.as_pointer(): datablock.name
+            for datablock in getattr(bpy.data, inventory_name)
+            if datablock.library is not None
+        }
+        if current_linked_state != pointer_names:
+            raise AssertionError(f"{stage} failure changed linked {inventory_name}")
+
+
+def _assert_transaction_failure_matrix():
+    for stage in (
+        "library-load-exit",
+        "adoption",
+        "linking",
+        "configuration",
+        "validation",
+        "cleanup",
+    ):
+        _assert_transaction_failure_stage(stage)
+
+
+def _create_incompatible_template(resource_collection=None, conflicts=None):
+    from figma_screen_sync.constants import SOURCE_OBJECT_NAME
+
+    incompatible_mesh = (
+        conflicts["meshes"]["Plane"]
+        if conflicts is not None
+        else bpy.data.meshes.new("Incompatible Template Mesh")
+    )
+    incompatible_object = bpy.data.objects.new(SOURCE_OBJECT_NAME, incompatible_mesh)
+    if resource_collection is not None:
+        resource_collection.objects.link(incompatible_object)
+    if conflicts is not None:
+        backup_material = conflicts["materials"]["CID_Screen"]
+        incompatible_mesh.materials.append(backup_material)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            backup_material.use_nodes = True
+        backup_image_node = backup_material.node_tree.nodes.new(
+            "ShaderNodeTexImage"
+        )
+        backup_image_node.name = "Task 2 Backup Image Reference"
+        backup_image_node.image = conflicts["images"]["pixel_LCD.png"]
+        backup_modifier = incompatible_object.modifiers.new(
+            "ScreenCreation",
+            "NODES",
+        )
+        backup_modifier.node_group = conflicts["node_groups"]["ScreenCreator"]
+    incompatible_object["screen_sync_test_customization"] = "preserve-backup"
+    incompatible_object.hide_viewport = True
+    incompatible_object.hide_render = True
+    try:
+        incompatible_object.hide_set(True)
+    except RuntimeError as error:
+        if "not in View Layer" not in str(error):
+            raise
+    return incompatible_object
+
+
+def _assert_restore_places_backup_before_append_and_survives_reopen(
+    fixture_kind,
+):
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.view_layers.new(f"Task 2 Backup {fixture_kind} View Layer")
+    original_collection = None
+    if fixture_kind == "hidden-collection":
+        original_collection = bpy.data.collections.new(
+            "Task 2 Hidden Backup Origin"
+        )
+        scene.collection.children.link(original_collection)
+        original_collection.hide_viewport = True
+        original_collection.hide_render = True
+        incompatible_object = _create_incompatible_template(
+            original_collection
+        )
+        for view_layer in scene.view_layers:
+            paths = _layer_collection_paths(
+                view_layer.layer_collection,
+                original_collection,
+            )
+            if len(paths) != 1:
+                raise AssertionError(
+                    "Hidden backup fixture has the wrong layer path count"
+                )
+            paths[0][-1].exclude = True
+            paths[0][-1].hide_viewport = True
+    elif fixture_kind == "no-users-collection":
+        incompatible_object = _create_incompatible_template()
+        if incompatible_object.users_collection:
+            raise AssertionError("No-user backup fixture unexpectedly has a collection")
+    else:
+        raise AssertionError(f"Unknown backup fixture: {fixture_kind}")
+
+    original_append = template_resources._append_bundled_template
+    placement_checks = {"count": 0}
+
+    def assert_backup_placement_before_append():
+        resource_matches = _exact_datablocks(
+            "collections",
+            RESOURCE_COLLECTION_NAME,
+            local=True,
+        )
+        if len(resource_matches) != 1:
+            raise AssertionError(
+                "Backup was not placed before the fresh resource append"
+            )
+        resource_collection = resource_matches[0]
+        if not any(
+            child is resource_collection
+            for child in scene.collection.children
+        ):
+            raise AssertionError(
+                "Backup resource collection was not linked before append"
+            )
+        if not any(
+            candidate is incompatible_object
+            for candidate in resource_collection.objects
+        ):
+            raise AssertionError(
+                "Renamed backup was not linked to the exact collection before append"
+            )
+        if (
+            resource_collection.hide_viewport
+            or resource_collection.hide_render
+            or incompatible_object.hide_viewport
+            or incompatible_object.hide_render
+        ):
+            raise AssertionError("Backup placement retained datablock hide flags")
+        for view_layer in scene.view_layers:
+            paths = _layer_collection_paths(
+                view_layer.layer_collection,
+                resource_collection,
+            )
+            if not paths or any(
+                path[-1].exclude or path[-1].hide_viewport
+                for path in paths
+            ):
+                raise AssertionError(
+                    "Backup resource collection is excluded before append"
+                )
+            if incompatible_object.hide_get(view_layer=view_layer):
+                raise AssertionError(
+                    "Backup object remains hidden in an active-scene view layer"
+                )
+        if not any(
+            incompatible_object.visible_get(view_layer=view_layer)
+            for view_layer in scene.view_layers
+        ):
+            raise AssertionError("Backup is not effectively visible before append")
+        placement_checks["count"] += 1
+        return original_append()
+
+    template_resources._append_bundled_template = (
+        assert_backup_placement_before_append
+    )
+    try:
+        result = template_resources.restore_bundled_template()
+    finally:
+        template_resources._append_bundled_template = original_append
+
+    if placement_checks["count"] != 1:
+        raise AssertionError("Backup placement was not checked exactly once")
+    backup_name = result.backup_object_name
+    if incompatible_object.name != backup_name:
+        raise AssertionError("Restore result did not retain the placed backup")
+    resource_collection = _local_exact_datablock(
+        "collections",
+        RESOURCE_COLLECTION_NAME,
+    )
+    if not any(
+        candidate is incompatible_object
+        for candidate in resource_collection.objects
+    ):
+        raise AssertionError("Successful restore lost the placed backup link")
+    if (
+        original_collection is not None
+        and not any(
+            candidate is incompatible_object
+            for candidate in original_collection.objects
+        )
+    ):
+        raise AssertionError("Restore removed the backup's original collection link")
+
+    descriptor, output_name = tempfile.mkstemp(
+        prefix=f"screen-sync-task-2-{fixture_kind}-",
+        suffix=".blend",
+    )
+    os.close(descriptor)
+    output_path = Path(output_name)
+    try:
+        save_result = bpy.ops.wm.save_as_mainfile(
+            filepath=str(output_path),
+            check_existing=False,
+        )
+        if "FINISHED" not in save_result:
+            raise AssertionError(
+                f"Backup placement save failed: {save_result}"
+            )
+        bpy.ops.wm.open_mainfile(filepath=str(output_path))
+        reopened_backup = _local_exact_datablock("objects", backup_name)
+        reopened_resource = _local_exact_datablock(
+            "collections",
+            RESOURCE_COLLECTION_NAME,
+        )
+        if not any(
+            child is reopened_resource
+            for child in bpy.context.scene.collection.children
+        ):
+            raise AssertionError(
+                "Reopened resource collection is absent from the active scene"
+            )
+        if not any(
+            candidate is reopened_backup
+            for candidate in reopened_resource.objects
+        ):
+            raise AssertionError(
+                "Reopened backup is absent from the exact resource collection"
+            )
+        if (
+            reopened_backup.hide_viewport
+            or reopened_backup.hide_render
+        ):
+            raise AssertionError("Reopened backup retained object hide flags")
+        for view_layer in bpy.context.scene.view_layers:
+            paths = _layer_collection_paths(
+                view_layer.layer_collection,
+                reopened_resource,
+            )
+            if not paths or any(
+                path[-1].exclude or path[-1].hide_viewport
+                for path in paths
+            ):
+                raise AssertionError(
+                    "Reopened resource collection is hidden or excluded"
+                )
+            if reopened_backup.hide_get(view_layer=view_layer):
+                raise AssertionError(
+                    "Reopened backup remains hidden in a view layer"
+                )
+        if not any(
+            reopened_backup.visible_get(view_layer=view_layer)
+            for view_layer in bpy.context.scene.view_layers
+        ):
+            raise AssertionError("Reopened backup is not effectively visible")
+        if (
+            fixture_kind == "hidden-collection"
+            and bpy.data.collections.get("Task 2 Hidden Backup Origin") is None
+        ):
+            raise AssertionError("Save/reopen lost the original hidden collection")
+        if bpy.data.objects.get(SOURCE_OBJECT_NAME) is None:
+            raise AssertionError("Save/reopen lost the fresh source object")
+    finally:
+        output_path.unlink(missing_ok=True)
+
+
+def _assert_durable_backups_survive_save_reopen():
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+    from figma_screen_sync.template_resources import (
+        resource_library_path,
+        restore_bundled_template,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(resource_library_path())
+    linked_collection = _link_bundled_resource_library(resource_library_path())
+    linked_scene = bpy.data.scenes.new("Task 2 Linked Resource Fixture")
+    linked_scene.collection.children.link(linked_collection)
+    resource_collection = bpy.data.collections.new(RESOURCE_COLLECTION_NAME)
+    bpy.context.scene.collection.children.link(resource_collection)
+    conflicts = _create_canonical_dependency_conflicts(resource_names)
+    incompatible_object = _create_incompatible_template(
+        resource_collection,
+        conflicts,
+    )
+
+    result = restore_bundled_template()
+
+    backup_names = {
+        inventory_name: {
+            canonical_name: conflict.name
+            for canonical_name, conflict in conflict_group.items()
+        }
+        for inventory_name, conflict_group in conflicts.items()
+    }
+    for inventory_name, conflict_group in conflicts.items():
+        for canonical_name, conflict in conflict_group.items():
+            _assert_backup_name(conflict, canonical_name)
+            if not conflict.use_fake_user:
+                raise AssertionError(
+                    f"Successful backup lacks fake user: "
+                    f"{inventory_name} {conflict.name}"
+                )
+    if incompatible_object.name != result.backup_object_name:
+        raise AssertionError("Restore result lost the backup object name")
+
+    descriptor, output_name = tempfile.mkstemp(
+        prefix="screen-sync-task-2-backups-",
+        suffix=".blend",
+    )
+    os.close(descriptor)
+    output_path = Path(output_name)
+    try:
+        save_result = bpy.ops.wm.save_as_mainfile(
+            filepath=str(output_path),
+            check_existing=False,
+        )
+        if "FINISHED" not in save_result:
+            raise AssertionError(f"Backup durability save failed: {save_result}")
+        bpy.ops.wm.open_mainfile(filepath=str(output_path))
+
+        reopened_collection = _local_exact_datablock(
+            "collections",
+            RESOURCE_COLLECTION_NAME,
+        )
+        reopened_backup = _local_exact_datablock(
+            "objects",
+            result.backup_object_name,
+        )
+        reopened_source = _local_exact_datablock(
+            "objects",
+            SOURCE_OBJECT_NAME,
+        )
+        if (
+            reopened_collection.objects.get(reopened_backup.name)
+            is not reopened_backup
+        ):
+            raise AssertionError("Reopened backup object is not in resource collection")
+        if not any(
+            reopened_backup.visible_get(view_layer=view_layer)
+            for view_layer in bpy.context.scene.view_layers
+        ):
+            raise AssertionError("Reopened backup object is not effectively visible")
+        if any(
+            reopened_source.visible_get(view_layer=view_layer)
+            for view_layer in bpy.context.scene.view_layers
+        ):
+            raise AssertionError("Reopened template source is viewport-visible")
+
+        for inventory_name, canonical_backups in backup_names.items():
+            for canonical_name, backup_name in canonical_backups.items():
+                reopened_backup_datablock = _local_exact_datablock(
+                    inventory_name,
+                    backup_name,
+                )
+                if not reopened_backup_datablock.use_fake_user:
+                    raise AssertionError(
+                        f"Reopened backup lost fake user: "
+                        f"{inventory_name} {canonical_name}"
+                    )
+
+        mesh_backup_name = backup_names["meshes"]["Plane"]
+        material_backup_name = backup_names["materials"]["CID_Screen"]
+        node_group_backup_name = backup_names["node_groups"]["ScreenCreator"]
+        image_backup_name = backup_names["images"]["pixel_LCD.png"]
+        if reopened_backup.data.name != mesh_backup_name:
+            raise AssertionError("Reopened backup mesh reference is invalid")
+        reopened_material = reopened_backup.data.materials[0]
+        if reopened_material.name != material_backup_name:
+            raise AssertionError("Reopened backup material reference is invalid")
+        if (
+            reopened_backup.modifiers["ScreenCreation"].node_group.name
+            != node_group_backup_name
+        ):
+            raise AssertionError("Reopened backup node-group reference is invalid")
+        if (
+            reopened_material.node_tree.nodes[
+                "Task 2 Backup Image Reference"
+            ].image.name
+            != image_backup_name
+        ):
+            raise AssertionError("Reopened backup image reference is invalid")
+
+        for inventory_name, canonical_names in resource_names.items():
+            for canonical_name in canonical_names:
+                if not _exact_datablocks(
+                    inventory_name,
+                    canonical_name,
+                    local=False,
+                ):
+                    raise AssertionError(
+                        f"Save/reopen lost linked {inventory_name}: {canonical_name}"
+                    )
+    finally:
+        output_path.unlink(missing_ok=True)
+
+
+def _assert_collision_free_repeated_restore_names():
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_collection = bpy.data.collections.new(RESOURCE_COLLECTION_NAME)
+    bpy.context.scene.collection.children.link(resource_collection)
+    _create_incompatible_template(resource_collection)
+    fixed_timestamp = "20260723T123456Z"
+    backup_base = f"{SOURCE_OBJECT_NAME}__ScreenSyncBackup_{fixed_timestamp}"
+    preexisting_names = (backup_base, f"{backup_base}_001")
+    for backup_name in preexisting_names:
+        backup_object = bpy.data.objects.new(backup_name, None)
+        resource_collection.objects.link(backup_object)
+
+    original_timestamp = getattr(
+        template_resources,
+        "_utc_backup_timestamp",
+        None,
+    )
+    template_resources._utc_backup_timestamp = lambda: fixed_timestamp
+    try:
+        first_result = template_resources.restore_bundled_template()
+        second_result = template_resources.restore_bundled_template()
+    finally:
+        if original_timestamp is None:
+            del template_resources._utc_backup_timestamp
+        else:
+            template_resources._utc_backup_timestamp = original_timestamp
+
+    expected_names = (f"{backup_base}_002", f"{backup_base}_003")
+    if (
+        first_result.backup_object_name,
+        second_result.backup_object_name,
+    ) != expected_names:
+        raise AssertionError(
+            "Repeated restore backup names are not deterministic: "
+            f"{first_result.backup_object_name}, "
+            f"{second_result.backup_object_name}"
+        )
+    for backup_name in (*preexisting_names, *expected_names):
+        backup_object = _local_exact_datablock("objects", backup_name)
+        if (
+            resource_collection.objects.get(backup_name) is not backup_object
+            or backup_object.hide_viewport
+            or backup_object.hide_render
+        ):
+            raise AssertionError(
+                f"Repeated restore did not preserve visible backup: {backup_name}"
+            )
+    if _local_exact_datablock("objects", SOURCE_OBJECT_NAME) is None:
+        raise AssertionError("Repeated restore lost the exact fresh source")
+
+
+def _assert_restored_canonical_inventory(resource_names, conflicts):
+    for inventory_name in (
+        "objects",
+        "meshes",
+        "materials",
+        "node_groups",
+        "images",
+        "collections",
+    ):
+        datablocks = getattr(bpy.data, inventory_name)
+        for canonical_name in resource_names[inventory_name]:
+            canonical_datablock = datablocks.get(canonical_name)
+            if canonical_datablock is None:
+                raise AssertionError(
+                    f"Restore is missing canonical {inventory_name}: {canonical_name}"
+                )
+            if canonical_datablock.library is not None:
+                raise AssertionError(
+                    f"Restored canonical {inventory_name} is library-linked: "
+                    f"{canonical_name}"
+                )
+    for inventory_name, canonical_conflicts in conflicts.items():
+        for canonical_name, conflicting_datablock in canonical_conflicts.items():
+            _assert_backup_name(conflicting_datablock, canonical_name)
+
+
+def _assert_successful_explicit_restore():
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+        TEMPLATE_VERSION,
+    )
+    from figma_screen_sync.template_resources import (
+        RestoreResult,
+        resource_library_path,
+        restore_bundled_template,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(resource_library_path())
+    resource_collection = bpy.data.collections.new(RESOURCE_COLLECTION_NAME)
+    resource_collection["screen_sync_test_restore"] = "keep-collection"
+    resource_collection.hide_viewport = True
+    resource_collection.hide_render = True
+    conflicts = _create_canonical_dependency_conflicts(resource_names)
+    incompatible_object = _create_incompatible_template(resource_collection)
+    inventory_before = _resource_inventory()
+
+    result = restore_bundled_template()
+
+    if not isinstance(result, RestoreResult):
+        raise AssertionError("Restore returned the wrong result type")
+    fresh_source = bpy.data.objects.get(SOURCE_OBJECT_NAME)
+    if fresh_source is None or fresh_source is incompatible_object:
+        raise AssertionError("Restore did not install a fresh exact source object")
+    if result.template_object_name != SOURCE_OBJECT_NAME:
+        raise AssertionError("Restore returned the wrong template object name")
+    if result.backup_object_name != incompatible_object.name:
+        raise AssertionError("Restore returned the wrong backup object name")
+    if result.template_version != TEMPLATE_VERSION:
+        raise AssertionError("Restore returned the wrong template version")
+    _assert_backup_name(incompatible_object, SOURCE_OBJECT_NAME)
+    if incompatible_object.get("screen_sync_test_customization") != "preserve-backup":
+        raise AssertionError("Restore did not preserve the customized backup object")
+    if resource_collection.objects.get(incompatible_object.name) is not incompatible_object:
+        raise AssertionError("Backup object is no longer linked to its collection")
+    if (
+        incompatible_object.hide_viewport
+        or incompatible_object.hide_render
+        or incompatible_object.hide_get()
+    ):
+        raise AssertionError("Backup object is not visible after restore")
+    if resource_collection.objects.get(SOURCE_OBJECT_NAME) is not fresh_source:
+        raise AssertionError("Fresh source object is not in the exact resource collection")
+    if (
+        bpy.context.scene.collection.children.get(RESOURCE_COLLECTION_NAME)
+        is not resource_collection
+    ):
+        raise AssertionError("Restore did not link the exact resource collection")
+    if resource_collection.get("screen_sync_test_restore") != "keep-collection":
+        raise AssertionError("Restore replaced the existing resource collection")
+    if resource_collection.get("screen_sync_template_version") != TEMPLATE_VERSION:
+        raise AssertionError("Restore did not update collection version metadata")
+    if resource_collection.hide_viewport or resource_collection.hide_render:
+        raise AssertionError("Restore did not make the resource collection visible")
+    if bpy.data.collections.get(f"{RESOURCE_COLLECTION_NAME}.001") is not None:
+        raise AssertionError("Restore leaked a suffixed resource collection")
+    _assert_restored_canonical_inventory(resource_names, conflicts)
+
+    inventory_after = _resource_inventory()
+    for inventory_name, pointers_before in inventory_before.items():
+        if not pointers_before.issubset(inventory_after[inventory_name]):
+            raise AssertionError(
+                f"Restore removed pre-existing {inventory_name} datablocks"
+            )
+    expected_deltas = {
+        "objects": len(resource_names["objects"]),
+        "meshes": len(resource_names["meshes"]),
+        "materials": len(resource_names["materials"]),
+        "node_groups": len(resource_names["node_groups"]),
+        "images": len(resource_names["images"]),
+        "collections": 0,
+    }
+    for inventory_name, expected_delta in expected_deltas.items():
+        actual_delta = (
+            len(inventory_after[inventory_name]) - len(inventory_before[inventory_name])
+        )
+        if actual_delta != expected_delta:
+            raise AssertionError(
+                f"Unexpected restore {inventory_name} inventory delta: "
+                f"expected {expected_delta}, received {actual_delta}"
+            )
+
+
+def _assert_failed_explicit_restore_rolls_back():
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    resource_names = _bundled_resource_names(
+        template_resources.resource_library_path()
+    )
+    resource_collection = bpy.data.collections.new(RESOURCE_COLLECTION_NAME)
+    resource_collection["screen_sync_test_restore_rollback"] = "keep-collection"
+    resource_collection["screen_sync_template_version"] = "preexisting-version"
+    resource_collection.hide_viewport = True
+    resource_collection.hide_render = True
+    bpy.context.scene.collection.children.link(resource_collection)
+    conflicts = _create_canonical_dependency_conflicts(resource_names)
+    incompatible_object = _create_incompatible_template(resource_collection)
+    inventory_before = _resource_inventory()
+    original_validate_source_contract = template_resources.validate_source_contract
+
+    def fail_fresh_validation():
+        exact_source = bpy.data.objects.get(SOURCE_OBJECT_NAME)
+        if exact_source is not None and exact_source is not incompatible_object:
+            raise ScreenSyncError("controlled restore validation failure")
+        return original_validate_source_contract()
+
+    template_resources.validate_source_contract = fail_fresh_validation
+    try:
+        _assert_raises(
+            template_resources.restore_bundled_template,
+            ScreenSyncError,
+            "controlled restore validation failure",
+        )
+    finally:
+        template_resources.validate_source_contract = original_validate_source_contract
+
+    if _resource_inventory() != inventory_before:
+        raise AssertionError("Failed restore changed datablock inventories")
+    if bpy.data.objects.get(SOURCE_OBJECT_NAME) is not incompatible_object:
+        raise AssertionError("Failed restore did not restore the original source name")
+    if incompatible_object.get("screen_sync_test_customization") != "preserve-backup":
+        raise AssertionError("Failed restore mutated the original source")
+    if (
+        not incompatible_object.hide_viewport
+        or not incompatible_object.hide_render
+        or not incompatible_object.hide_get()
+    ):
+        raise AssertionError("Failed restore changed original source visibility")
+    if resource_collection.objects.get(SOURCE_OBJECT_NAME) is not incompatible_object:
+        raise AssertionError("Failed restore unlinked the original source")
+    if resource_collection.get("screen_sync_template_version") != "preexisting-version":
+        raise AssertionError("Failed restore changed collection version metadata")
+    if not resource_collection.hide_viewport or not resource_collection.hide_render:
+        raise AssertionError("Failed restore changed collection visibility")
+    for inventory_name, canonical_conflicts in conflicts.items():
+        datablocks = getattr(bpy.data, inventory_name)
+        for canonical_name, conflicting_datablock in canonical_conflicts.items():
+            if datablocks.get(canonical_name) is not conflicting_datablock:
+                raise AssertionError(
+                    f"Failed restore did not restore {inventory_name} name: "
+                    f"{canonical_name}"
+                )
+
+
+def _assert_template_resource_restore_transactions():
+    _assert_successful_explicit_restore()
+    _assert_failed_explicit_restore_rolls_back()
+    _assert_restore_places_backup_before_append_and_survives_reopen(
+        "hidden-collection"
+    )
+    _assert_restore_places_backup_before_append_and_survives_reopen(
+        "no-users-collection"
+    )
+    _assert_durable_backups_survive_save_reopen()
+    _assert_collision_free_repeated_restore_names()
+
+
+def _assert_owned_update_rejected(screen, action, error_type, message):
+    material = _material(screen)
+    image = _image(screen)
+    object_name = screen.name
+    material_name = material.name
+    image_name = image.name
+    dimensions = _dimensions(screen)
+    inventory = _inventory()
+
+    _assert_raises(action, error_type, message)
+
+    if screen.name != object_name:
+        raise AssertionError("Rejected ownership update renamed the screen")
+    if _material(screen) != material or material.name != material_name:
+        raise AssertionError("Rejected ownership update changed the material")
+    if _image(screen) != image or image.name != image_name:
+        raise AssertionError("Rejected ownership update changed the image")
+    if _dimensions(screen) != dimensions:
+        raise AssertionError("Rejected ownership update changed physical dimensions")
+    if _inventory() != inventory:
+        raise AssertionError("Rejected ownership update leaked datablocks")
+
+
+def _restore_properties(owner, values):
+    for key, value in values.items():
+        if value is None:
+            owner.pop(key, None)
+        else:
+            owner[key] = value
+
+
+def _remove_test_object(test_object):
+    mesh = test_object.data if test_object.type == "MESH" else None
+    bpy.data.objects.remove(test_object, do_unlink=True)
+    if mesh is not None and mesh.users == 0:
+        bpy.data.meshes.remove(mesh, do_unlink=True)
+
+
+def _assert_validation_requires_use_nodes(screen_service, error_type):
+    socket = SimpleNamespace(value=1.0)
+    modifier = SimpleNamespace(
+        type="NODES",
+        node_group=SimpleNamespace(name="ScreenCreator"),
+        properties=SimpleNamespace(
+            inputs=SimpleNamespace(
+                Socket_2=socket,
+                Socket_3=socket,
+                Socket_16=socket,
+            )
+        ),
+    )
+    source_object = SimpleNamespace(
+        type="MESH",
+        modifiers={"ScreenCreation": modifier},
+    )
+    source_material = SimpleNamespace(
+        use_nodes=False,
+        node_tree=SimpleNamespace(
+            nodes={
+                "Image Texture": SimpleNamespace(bl_idname="ShaderNodeTexImage"),
+            }
+        ),
+    )
+    original_bpy = screen_service.bpy
+    screen_service.bpy = SimpleNamespace(
+        data=SimpleNamespace(
+            objects={"ScreenCreator_Base": source_object},
+            materials={"CID_Screen": source_material},
+            node_groups={"ScreenCreator": modifier.node_group},
+        )
+    )
+    try:
+        _assert_raises(
+            screen_service.validate_source_contract,
+            error_type,
+            "CID_Screen.use_nodes",
+        )
+    finally:
+        screen_service.bpy = original_bpy
+
+
+class _PanelLayout:
+    def __init__(self):
+        self.operations = []
+
+    def row(self):
+        self.operations.append("row")
+        return self
+
+    def label(self, **kwargs):
+        self.operations.append(("label", kwargs.get("text")))
+
+    def operator(self, operator_id, **_kwargs):
+        self.operations.append(("operator", operator_id))
+
+    def separator(self):
+        self.operations.append("separator")
+
+    def box(self):
+        self.operations.append("box")
+        return self
+
+    def prop(self, _owner, property_name, **_kwargs):
+        self.operations.append(("prop", property_name))
+
+
+def _assert_unregistered_addon_state(addon, timer, load_handler=None):
+    if bpy.app.timers.is_registered(timer):
+        raise AssertionError("Add-on cleanup left a persistent timer registered")
+    handler = load_handler or getattr(addon, "_load_pre_handler", None)
+    if handler is not None and handler in bpy.app.handlers.load_pre:
+        raise AssertionError("Add-on cleanup left a load_pre handler registered")
+    if getattr(bpy.types, "SCREEN_SYNC_PT_main", None) is not None:
+        raise AssertionError("Add-on cleanup left the panel registered")
+    if getattr(bpy.types, "SCREEN_SYNC_OT_restore_template", None) is not None:
+        raise AssertionError("Add-on cleanup left the restore operator registered")
+    for property_name in (
+        "screen_sync_connection_status",
+        "screen_sync_last_message",
+        "screen_sync_import_path",
+        "screen_sync_lock_physical_size",
+    ):
+        if hasattr(bpy.types.Scene, property_name):
+            raise AssertionError(f"Add-on cleanup left scene property: {property_name}")
+
+
+def _require_registered_load_handler(addon):
+    handler = getattr(addon, "_load_pre_handler", None)
+    if not callable(handler):
+        raise AssertionError("Add-on is missing its persistent load_pre handler")
+    registrations = sum(
+        registered_handler is handler
+        for registered_handler in bpy.app.handlers.load_pre
+    )
+    if registrations != 1:
+        raise AssertionError(
+            f"Expected one Screen Sync load_pre handler, received {registrations}"
+        )
+    if not hasattr(handler, "_bpy_persistent"):
+        raise AssertionError("Screen Sync load_pre handler is not persistent")
+    return handler
+
+
+def _assert_endpoint_closed(port):
+    try:
+        connection = socket.create_connection(("127.0.0.1", port), timeout=0.2)
+    except OSError:
+        return
+    connection.close()
+    raise AssertionError("Simulated file load left the bridge endpoint active")
+
+
+def _assert_partial_register_rolls_back(addon):
+    addon.unregister()
+    timer = addon._main_thread_timer
+    original_register_timer = addon._register_timer
+
+    def fail_after_registering_timer():
+        original_register_timer()
+        raise RuntimeError("controlled timer registration failure")
+
+    addon._register_timer = fail_after_registering_timer
+    try:
+        _assert_raises(addon.register, RuntimeError, "controlled timer registration failure")
+    finally:
+        addon._register_timer = original_register_timer
+
+    _assert_unregistered_addon_state(addon, timer)
+
+
+def _assert_panel_draw(addon):
+    layout = _PanelLayout()
+    addon.SCREEN_SYNC_PT_main.draw(SimpleNamespace(layout=layout), bpy.context)
+    if ("operator", "screen_sync.import_image") not in layout.operations:
+        raise AssertionError("Panel draw did not expose local image import")
+    if ("prop", "screen_sync_lock_physical_size") not in layout.operations:
+        raise AssertionError("Panel draw did not expose the active Figma size lock")
+
+
+def _assert_failed_start_does_not_start_bridge(addon, operators, scene):
+    controller = addon.get_bridge_controller()
+    original_ensure_template_resources = operators.ensure_template_resources
+    original_start = controller.start
+    start_calls = []
+    expected_message = (
+        "Connection failed: Bundled template resource library is unavailable. "
+        "Reinstall Figma Screen Sync."
+    )
+
+    def fail_template_initialization():
+        raise RuntimeError(
+            "  Bundled template resource library is unavailable.\n"
+            "Reinstall Figma Screen Sync.  "
+        )
+
+    def reject_bridge_start():
+        start_calls.append(True)
+        raise AssertionError(
+            "Bridge start ran after template initialization failed"
+        )
+
+    operators.ensure_template_resources = fail_template_initialization
+    controller.start = reject_bridge_start
+    try:
+        try:
+            result = bpy.ops.screen_sync.start_bridge()
+        except RuntimeError as error:
+            if expected_message not in str(error):
+                raise AssertionError(
+                    "Failed start did not report the sanitized initialization error"
+                ) from error
+        else:
+            if "CANCELLED" not in result:
+                raise AssertionError(f"Failed start did not cancel: {result}")
+    finally:
+        operators.ensure_template_resources = original_ensure_template_resources
+        controller.start = original_start
+
+    if start_calls:
+        raise AssertionError("Failed initialization called the bridge controller")
+    if addon.is_bridge_running() or controller._is_running():
+        raise AssertionError("Failed initialization left the bridge running")
+    if scene.screen_sync_connection_status != "Disconnected":
+        raise AssertionError("Failed initialization did not leave the scene disconnected")
+    if scene.screen_sync_last_message != expected_message:
+        raise AssertionError(
+            "Failed initialization did not preserve the actionable error message"
+        )
+
+
+def _assert_start_bridge_initializes_blank_file():
+    import figma_screen_sync as addon
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    addon.unregister()
+    addon.register()
+    try:
+        if bpy.data.objects.get(SOURCE_OBJECT_NAME) is not None:
+            raise AssertionError("Blank-file fixture already has a template source")
+
+        result = bpy.ops.screen_sync.start_bridge()
+        if "FINISHED" not in result:
+            raise AssertionError(
+                f"Blank-file Start Figma Connection did not finish: {result}"
+            )
+        if bpy.data.objects.get(SOURCE_OBJECT_NAME) is None:
+            raise AssertionError(
+                "Start Figma Connection did not initialize the template source"
+            )
+        if bpy.data.collections.get(RESOURCE_COLLECTION_NAME) is None:
+            raise AssertionError(
+                "Start Figma Connection did not initialize the resource collection"
+            )
+        controller = addon.get_bridge_controller()
+        if not controller._enqueue_payload(_payload("blank:bridge", "Blank Bridge")):
+            raise AssertionError("Blank-file bridge did not accept its first payload")
+        addon._main_thread_timer()
+        generated_screen = _screen_for_node("blank:bridge")
+        resource_collection = bpy.data.collections[RESOURCE_COLLECTION_NAME]
+        if generated_screen is None:
+            raise AssertionError("Blank-file bridge did not create a screen")
+        if resource_collection.objects.get(generated_screen.name) is generated_screen:
+            raise AssertionError("Blank-file bridge placed output in template resources")
+    finally:
+        addon.unregister()
+
+
+def _assert_restore_operator_lifecycle_and_ui():
+    import figma_screen_sync as addon
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+        TEMPLATE_VERSION,
+    )
+    from figma_screen_sync.screen_service import validate_source_contract
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    addon.register()
+    try:
+        scene = bpy.context.scene
+        if bpy.ops.screen_sync.restore_template.poll():
+            raise AssertionError("Restore is available without an incompatible source")
+        missing_layout = _PanelLayout()
+        addon.SCREEN_SYNC_PT_main.draw(
+            SimpleNamespace(layout=missing_layout),
+            bpy.context,
+        )
+        if ("operator", "screen_sync.restore_template") in missing_layout.operations:
+            raise AssertionError("Panel showed restore for a missing template")
+
+        resource_collection = bpy.data.collections.new(RESOURCE_COLLECTION_NAME)
+        scene.collection.children.link(resource_collection)
+        incompatible_source = _create_incompatible_template(resource_collection)
+        if not bpy.ops.screen_sync.restore_template.poll():
+            raise AssertionError("Restore is unavailable for an incompatible source")
+        incompatible_layout = _PanelLayout()
+        addon.SCREEN_SYNC_PT_main.draw(
+            SimpleNamespace(layout=incompatible_layout),
+            bpy.context,
+        )
+        if (
+            "operator",
+            "screen_sync.restore_template",
+        ) not in incompatible_layout.operations:
+            raise AssertionError("Panel did not show restore for an incompatible source")
+
+        controller = addon.get_bridge_controller()
+        controller.start()
+        addon.mark_bridge_started()
+        if not addon.is_bridge_running():
+            raise AssertionError("Restore fixture did not start the bridge")
+
+        restore_result = bpy.ops.screen_sync.restore_template()
+        if restore_result != {"FINISHED"}:
+            raise AssertionError(f"Restore did not finish: {restore_result}")
+        if addon.is_bridge_running() or controller._is_running():
+            raise AssertionError("Restore did not stop the bridge")
+        if controller._session_token is not None or controller.pop_payload() is not None:
+            raise AssertionError("Restore did not clear bridge session state")
+        restored_source = bpy.data.objects.get(SOURCE_OBJECT_NAME)
+        if restored_source is None or restored_source is incompatible_source:
+            raise AssertionError("Restore did not install a fresh template source")
+        if "__ScreenSyncBackup_" not in incompatible_source.name:
+            raise AssertionError("Restore did not preserve a named backup source")
+        if (
+            incompatible_source.name not in scene.screen_sync_last_message
+            or TEMPLATE_VERSION not in scene.screen_sync_last_message
+        ):
+            raise AssertionError("Restore message omitted its backup or template version")
+        validate_source_contract()
+        if bpy.ops.screen_sync.restore_template.poll():
+            raise AssertionError("Restore remains available after a successful restore")
+        restored_layout = _PanelLayout()
+        addon.SCREEN_SYNC_PT_main.draw(
+            SimpleNamespace(layout=restored_layout),
+            bpy.context,
+        )
+        if ("operator", "screen_sync.restore_template") in restored_layout.operations:
+            raise AssertionError("Panel showed restore for a valid template")
+
+        addon._load_pre_handler(None)
+        if bpy.data.objects.get(SOURCE_OBJECT_NAME) is not restored_source:
+            raise AssertionError("load_pre removed the appended template resources")
+
+        descriptor, output_name = tempfile.mkstemp(
+            prefix="screen-sync-task-3-restore-",
+            suffix=".blend",
+        )
+        os.close(descriptor)
+        output_path = Path(output_name)
+        try:
+            save_result = bpy.ops.wm.save_as_mainfile(
+                filepath=str(output_path),
+                check_existing=False,
+            )
+            if save_result != {"FINISHED"}:
+                raise AssertionError(f"Restore fixture save failed: {save_result}")
+            bpy.ops.wm.open_mainfile(filepath=str(output_path))
+            reopened_source = bpy.data.objects.get(SOURCE_OBJECT_NAME)
+            if reopened_source is None or reopened_source.library is not None:
+                raise AssertionError("Reopened restore fixture lost editable resources")
+            validate_source_contract()
+        finally:
+            output_path.unlink(missing_ok=True)
+    finally:
+        addon.unregister()
+
+
+def _assert_addon_registration_and_lifecycle():
+    import figma_screen_sync as addon
+    import figma_screen_sync.bridge as bridge
+    import figma_screen_sync.operators as operators
+
+    if "screen_service" in Path(bridge.__file__).read_text(encoding="utf-8"):
+        raise AssertionError("The networking module must not import screen_service")
+
+    _assert_partial_register_rolls_back(addon)
+    addon.register()
+    other_scene = bpy.data.scenes.new("Screen Sync Lifecycle Status")
+    try:
+        for operator_id in (
+            "screen_sync.start_bridge",
+            "screen_sync.stop_bridge",
+            "screen_sync.import_image",
+            "screen_sync.restore_template",
+        ):
+            category, name = operator_id.split(".", maxsplit=1)
+            if not hasattr(getattr(bpy.ops, category), name):
+                raise AssertionError(f"Missing registered operator: {operator_id}")
+        if getattr(bpy.types, "SCREEN_SYNC_OT_restore_template", None) is None:
+            raise AssertionError("Missing registered restore operator class")
+        if getattr(bpy.types, "SCREEN_SYNC_PT_main", None) is None:
+            raise AssertionError("Missing registered Screen Sync panel")
+        if not bpy.app.timers.is_registered(addon._main_thread_timer):
+            raise AssertionError("Missing persistent Screen Sync main-thread timer")
+        timer = addon._main_thread_timer
+        load_handler = _require_registered_load_handler(addon)
+        addon.register()
+        if not bpy.app.timers.is_registered(timer):
+            raise AssertionError("Repeated registration removed the timer")
+        if _require_registered_load_handler(addon) is not load_handler:
+            raise AssertionError("Repeated registration replaced the load_pre handler")
+        import_operator = bpy.ops.screen_sync.import_image.get_rna_type()
+        if import_operator.properties["filter_glob"].default != "*.png;*.jpg;*.jpeg":
+            raise AssertionError("Local image operator is missing the required file filter")
+
+        scene = bpy.context.scene
+        for target_scene in (scene, other_scene):
+            for property_name in (
+                "screen_sync_connection_status",
+                "screen_sync_last_message",
+                "screen_sync_import_path",
+                "screen_sync_lock_physical_size",
+            ):
+                if not hasattr(target_scene, property_name):
+                    raise AssertionError(
+                        f"Missing registered scene property: {property_name}"
+                    )
+
+        for operator_class in (
+            addon.SCREEN_SYNC_OT_start_bridge,
+            addon.SCREEN_SYNC_OT_stop_bridge,
+            addon.SCREEN_SYNC_OT_import_image,
+        ):
+            if not operator_class.poll(bpy.context) or operator_class.poll(None):
+                raise AssertionError(f"Invalid poll guard: {operator_class.bl_idname}")
+
+        _assert_failed_start_does_not_start_bridge(addon, operators, scene)
+
+        result = bpy.ops.screen_sync.start_bridge()
+        if "FINISHED" not in result:
+            raise AssertionError(f"Start bridge did not finish: {result}")
+        if not addon.is_bridge_running():
+            raise AssertionError("Start bridge did not start the controller")
+        for target_scene in (scene, other_scene):
+            if target_scene.screen_sync_connection_status != "Waiting for Figma":
+                raise AssertionError("Start bridge did not set every scene waiting")
+
+        original_ensure_template_resources = operators.ensure_template_resources
+
+        def reject_reinitialization():
+            raise AssertionError("Repeated start initialized template resources")
+
+        operators.ensure_template_resources = reject_reinitialization
+        try:
+            result = bpy.ops.screen_sync.start_bridge()
+            if "FINISHED" not in result:
+                raise AssertionError(f"Repeated start did not finish: {result}")
+        finally:
+            operators.ensure_template_resources = original_ensure_template_resources
+        if scene.screen_sync_connection_status != "Waiting for Figma":
+            raise AssertionError("Repeated start changed the connection status")
+
+        controller = addon.get_bridge_controller()
+        pending_load_payload = _payload("load:pending", "Pending Before Load")
+        if not controller._enqueue_payload(pending_load_payload):
+            raise AssertionError("Bridge did not accept pending pre-load work")
+        active_port = controller.port
+        load_handler(None)
+        if addon.is_bridge_running():
+            raise AssertionError("load_pre handler left the bridge marked active")
+        if controller._is_running():
+            raise AssertionError("load_pre handler left the bridge server running")
+        if controller._session_token is not None:
+            raise AssertionError("load_pre handler retained the bridge session token")
+        if controller.pop_payload() is not None:
+            raise AssertionError("load_pre handler retained queued screen work")
+        for target_scene in (scene, other_scene):
+            if target_scene.screen_sync_connection_status != "Disconnected":
+                raise AssertionError("load_pre handler did not clear scene status")
+        _assert_endpoint_closed(active_port)
+        addon._main_thread_timer()
+        if _screen_for_node("load:pending") is not None:
+            raise AssertionError("load_pre handler allowed queued work after file load")
+
+        restart_after_load = bpy.ops.screen_sync.start_bridge()
+        if "FINISHED" not in restart_after_load or not addon.is_bridge_running():
+            raise AssertionError("Bridge did not restart after simulated file load")
+
+        first_payload = _payload("timer:1", "Timer First")
+        second_payload = _payload("timer:2", "Timer Second")
+        if not controller._enqueue_payload(first_payload):
+            raise AssertionError("Bridge did not accept the first timer payload")
+        if not controller._enqueue_payload(second_payload):
+            raise AssertionError("Bridge did not accept the second timer payload")
+        if addon._main_thread_timer() != 0.2:
+            raise AssertionError("Registered timer must run again after 0.2 seconds")
+
+        first_screen = _screen_for_node("timer:1")
+        if first_screen is None:
+            raise AssertionError("Main-thread timer did not create the first screen")
+        if _screen_for_node("timer:2") is not None:
+            raise AssertionError("Main-thread timer drained more than one payload")
+
+        bpy.context.view_layer.objects.active = first_screen
+        first_screen.select_set(True)
+        _assert_panel_draw(addon)
+        scene.screen_sync_lock_physical_size = True
+        if not first_screen["screen_sync_lock_physical_size"]:
+            raise AssertionError("Lock control did not update the active linked screen")
+        first_size = _dimensions(first_screen)
+
+        import_result = bpy.ops.screen_sync.import_image(filepath=str(IMAGE_FIXTURE))
+        if "FINISHED" not in import_result:
+            raise AssertionError(f"Local image import did not finish: {import_result}")
+        imported_screen = bpy.context.view_layer.objects.active
+        if imported_screen.get("screen_sync_source_kind") != "local":
+            raise AssertionError("Local image operator did not create a local screen")
+        if imported_screen.get("screen_sync_lock_physical_size"):
+            raise AssertionError("Local image import incorrectly applied the active lock")
+        if not scene.screen_sync_import_path:
+            raise AssertionError("Local image import did not persist its selected path")
+
+        original_import_local_image = operators.import_local_image
+
+        def fail_if_called(_filepath):
+            raise AssertionError("Unsupported extension reached screen_service")
+
+        operators.import_local_image = fail_if_called
+        try:
+            try:
+                unsupported_result = bpy.ops.screen_sync.import_image(
+                    filepath=str(IMAGE_FIXTURE.with_suffix(".gif"))
+                )
+            except RuntimeError as error:
+                if "Choose a PNG or JPG image to import" not in str(error):
+                    raise AssertionError(
+                        "Unsupported image extension raised the wrong operator error"
+                    ) from error
+            else:
+                if "CANCELLED" not in unsupported_result:
+                    raise AssertionError("Unsupported image extension did not cancel")
+        finally:
+            operators.import_local_image = original_import_local_image
+        if "PNG or JPG" not in scene.screen_sync_last_message:
+            raise AssertionError("Unsupported image extension was not reported")
+
+        addon._main_thread_timer()
+        if _screen_for_node("timer:2") is None:
+            raise AssertionError("Second timer pass did not create the queued screen")
+
+        if not controller._enqueue_payload(
+            _payload("timer:1", "Timer First Updated", width_px=640, height_px=360)
+        ):
+            raise AssertionError("Bridge did not accept the locked update payload")
+        addon._main_thread_timer()
+        if _dimensions(first_screen) != first_size:
+            raise AssertionError("Locked screen changed physical dimensions on update")
+
+        stopped_payload = _payload("timer:stopped", "Stopped Timer")
+        if not controller._enqueue_payload(stopped_payload):
+            raise AssertionError("Bridge did not accept the pending stop payload")
+        result = bpy.ops.screen_sync.stop_bridge()
+        if "FINISHED" not in result:
+            raise AssertionError(f"Stop bridge did not finish: {result}")
+        if addon.is_bridge_running():
+            raise AssertionError("Stop bridge did not stop the controller")
+        addon._main_thread_timer()
+        if _screen_for_node("timer:stopped") is not None:
+            raise AssertionError("Stopped bridge timer processed a pending payload")
+        if controller.pop_payload() is not None:
+            raise AssertionError("Stopped bridge retained a pending payload")
+        for target_scene in (scene, other_scene):
+            if target_scene.screen_sync_connection_status != "Disconnected":
+                raise AssertionError("Stop bridge did not disconnect every scene")
+
+        repeated_stop_result = bpy.ops.screen_sync.stop_bridge()
+        if "FINISHED" not in repeated_stop_result:
+            raise AssertionError(f"Repeated stop did not finish: {repeated_stop_result}")
+
+        restart_result = bpy.ops.screen_sync.start_bridge()
+        if "FINISHED" not in restart_result or not addon.is_bridge_running():
+            raise AssertionError("Bridge did not restart before add-on unregister")
+        addon._main_thread_timer()
+        if _screen_for_node("timer:stopped") is not None:
+            raise AssertionError("Restart processed payload queued before disconnect")
+
+        old_timer = addon._main_thread_timer
+        old_load_handler = addon._load_pre_handler
+        old_controller = addon.get_bridge_controller()
+        addon = importlib.reload(addon)
+        if old_controller._is_running():
+            raise AssertionError("Reload did not stop the prior bridge controller")
+        _assert_unregistered_addon_state(addon, old_timer, old_load_handler)
+        addon.register()
+        if not bpy.app.timers.is_registered(addon._main_thread_timer):
+            raise AssertionError("Reloaded add-on did not register its timer")
+        _require_registered_load_handler(addon)
+        if bpy.app.timers.is_registered(old_timer):
+            raise AssertionError("Reload left a duplicate prior timer callback")
+        if old_load_handler in bpy.app.handlers.load_pre:
+            raise AssertionError("Reload left a duplicate prior load_pre handler")
+    finally:
+        addon.unregister()
+        bpy.data.scenes.remove(other_scene, do_unlink=True)
+
+    if addon.is_bridge_running():
+        raise AssertionError("Add-on unregister did not stop the bridge")
+    _assert_unregistered_addon_state(addon, addon._main_thread_timer)
+
+
+def main():
+    if str(ADDON_ROOT) not in sys.path:
+        sys.path.insert(0, str(ADDON_ROOT))
+
+    _assert_blank_start_initializes_template()
+    _assert_template_resource_blank_initialization()
+    _assert_template_resource_ensure_edge_cases()
+    _assert_template_resource_restore_transactions()
+    print(
+        "SCREEN_SYNC_TASK_2_PASS "
+        "scenarios=32 "
+        "failure_injections=16 "
+        "save_reopen=3 "
+        "repeated_restores=2"
+    )
+
+    _assert_start_bridge_initializes_blank_file()
+    _assert_blank_import_initializes_template()
+    _assert_restore_operator_lifecycle_and_ui()
+
+    fixture_path = Path(os.environ["SCREEN_SYNC_BLEND_FIXTURE"])
+    fixture_mtime_ns = fixture_path.stat().st_mtime_ns
+    bpy.ops.wm.open_mainfile(filepath=str(fixture_path))
+
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.naming import build_names
+    from figma_screen_sync.screen_service import (
+        ScreenSyncError,
+        create_or_update_screen,
+        import_local_image,
+        validate_source_contract,
+    )
+
+    _assert_addon_registration_and_lifecycle()
+
+    contract = validate_source_contract()
+    source = bpy.data.objects["ScreenCreator_Base"]
+    source_material = bpy.data.materials["CID_Screen"]
+    if contract.source_object is not source:
+        raise AssertionError("Source contract returned the wrong source object")
+    if contract.source_material is not source_material:
+        raise AssertionError("Source contract returned the wrong source material")
+    if contract.modifier != source.modifiers["ScreenCreation"]:
+        raise AssertionError("Source contract returned the wrong modifier")
+    if contract.image_node.bl_idname != "ShaderNodeTexImage":
+        raise AssertionError("Source contract returned the wrong image node")
+    if not source_material.use_nodes:
+        raise AssertionError("Source fixture material must use nodes")
+    _assert_validation_requires_use_nodes(screen_service, ScreenSyncError)
+
+    payload_a = _payload("1:2", "Primary Screen")
+    payload_b = _payload("1:3", "Secondary Screen")
+    screen_a = create_or_update_screen(payload_a)
+    screen_b = create_or_update_screen(payload_b)
+
+    if screen_a == screen_b:
+        raise AssertionError("Figma identities created the same screen object")
+    for screen in (screen_a, screen_b):
+        width_mm, height_mm = _dimensions(screen)
+        _assert_close(width_mm, 50.8)
+        _assert_close(height_mm, 28.575)
+    if _material(screen_a) == _material(screen_b):
+        raise AssertionError("Generated screens share a material")
+    if _image(screen_a) == _image(screen_b):
+        raise AssertionError("Generated screens share an image")
+    if not _image(screen_a).packed_file or not _image(screen_b).packed_file:
+        raise AssertionError("Generated images must be packed")
+    if any(slot.material == source_material for slot in screen_a.material_slots):
+        raise AssertionError("Generated screen retains the source screen material")
+    if not any(slot.material == source_material for slot in source.material_slots):
+        raise AssertionError("Source object no longer references CID_Screen")
+    if source.modifiers["ScreenCreation"].properties.inputs.Socket_16.value != source_material:
+        raise AssertionError("Source modifier no longer references CID_Screen")
+    if screen_a["screen_sync_file_key"] != "file-a":
+        raise AssertionError("Generated screen is missing its Figma file key")
+    if screen_a["screen_sync_node_id"] != "1:2":
+        raise AssertionError("Generated screen is missing its Figma node id")
+    if screen_a.get("screen_sync_generated_by") != "figma_screen_sync":
+        raise AssertionError("Generated screen is missing its add-on marker")
+    ownership_ids = set()
+    for screen in (screen_a, screen_b):
+        ownership_id = screen.get(OWNERSHIP_KEY)
+        if not isinstance(ownership_id, str) or not ownership_id:
+            raise AssertionError("Generated screen is missing its unique ownership marker")
+        ownership_ids.add(ownership_id)
+        material = _material(screen)
+        image = _image(screen)
+        if screen.get(GENERATED_MATERIAL_KEY) != material.name:
+            raise AssertionError("Generated screen is missing its material name metadata")
+        if screen.get(GENERATED_IMAGE_KEY) != image.name:
+            raise AssertionError("Generated screen is missing its image name metadata")
+        if material.get(OWNERSHIP_KEY) != ownership_id:
+            raise AssertionError("Generated material does not share the screen ownership marker")
+        if image.get(OWNERSHIP_KEY) != ownership_id:
+            raise AssertionError("Generated image does not share the screen ownership marker")
+    if len(ownership_ids) != 2:
+        raise AssertionError("Generated screens reused an ownership marker")
+    screen_a_ownership_id = screen_a[OWNERSHIP_KEY]
+
+    owned_material_a = _material(screen_a)
+    source_material_name = source_material.name
+    source_image_before_reassignment = _image(source)
+    inventory_before_reassignment = _inventory()
+    screen_a.modifiers["ScreenCreation"].properties.inputs.Socket_16.value = source_material
+    try:
+        _assert_raises(
+            lambda: create_or_update_screen(
+                _payload("1:2", "Must Not Mutate CID Screen")
+            ),
+            ScreenSyncError,
+            "generated material assignment",
+        )
+        if source_material.name != source_material_name:
+            raise AssertionError("Rejected update renamed CID_Screen")
+        if _image(source) != source_image_before_reassignment:
+            raise AssertionError("Rejected update changed the CID_Screen image")
+        if _inventory() != inventory_before_reassignment:
+            raise AssertionError("Rejected CID_Screen update leaked datablocks")
+    finally:
+        screen_a.modifiers["ScreenCreation"].properties.inputs.Socket_16.value = (
+            owned_material_a
+        )
+
+    owned_material_b = _material(screen_b)
+    owned_image_a = _image(screen_a)
+    owned_material_a_name = owned_material_a.name
+    owned_image_a_name = owned_image_a.name
+    inventory_before_shared_material = _inventory()
+    screen_b.modifiers["ScreenCreation"].properties.inputs.Socket_16.value = (
+        owned_material_a
+    )
+    try:
+        _assert_raises(
+            lambda: create_or_update_screen(
+                _payload("1:2", "Must Not Update Shared Material")
+            ),
+            ScreenSyncError,
+            "shared generated material",
+        )
+        if owned_material_a.name != owned_material_a_name:
+            raise AssertionError("Rejected shared-material update renamed the material")
+        if owned_image_a.name != owned_image_a_name:
+            raise AssertionError("Rejected shared-material update renamed the image")
+        if _image(screen_a) != owned_image_a:
+            raise AssertionError("Rejected shared-material update replaced the image")
+        if _inventory() != inventory_before_shared_material:
+            raise AssertionError("Rejected shared-material update leaked datablocks")
+    finally:
+        screen_b.modifiers["ScreenCreation"].properties.inputs.Socket_16.value = (
+            owned_material_b
+        )
+
+    generated_image_name = screen_a.pop(GENERATED_IMAGE_KEY)
+    try:
+        _assert_owned_update_rejected(
+            screen_a,
+            lambda: create_or_update_screen(
+                _payload("1:2", "Must Reject Missing Image Metadata")
+            ),
+            ScreenSyncError,
+            "generated image metadata",
+        )
+    finally:
+        screen_a[GENERATED_IMAGE_KEY] = generated_image_name
+
+    screen_a_ownership = screen_a[OWNERSHIP_KEY]
+    screen_a[OWNERSHIP_KEY] = screen_b[OWNERSHIP_KEY]
+    try:
+        _assert_owned_update_rejected(
+            screen_a,
+            lambda: create_or_update_screen(
+                _payload("1:2", "Must Reject Forged Screen Ownership")
+            ),
+            ScreenSyncError,
+            "generated material ownership",
+        )
+    finally:
+        screen_a[OWNERSHIP_KEY] = screen_a_ownership
+
+    screen_a_image_name = screen_a[GENERATED_IMAGE_KEY]
+    screen_a[GENERATED_IMAGE_KEY] = screen_b[GENERATED_IMAGE_KEY]
+    try:
+        _assert_owned_update_rejected(
+            screen_a,
+            lambda: create_or_update_screen(
+                _payload("1:2", "Must Reject Forged Image Metadata")
+            ),
+            ScreenSyncError,
+            "generated image ownership",
+        )
+    finally:
+        screen_a[GENERATED_IMAGE_KEY] = screen_a_image_name
+
+    screen_a_image = _image(screen_a)
+    screen_a_image_ownership = screen_a_image[OWNERSHIP_KEY]
+    screen_a_image[OWNERSHIP_KEY] = screen_b[OWNERSHIP_KEY]
+    try:
+        _assert_owned_update_rejected(
+            screen_a,
+            lambda: create_or_update_screen(
+                _payload("1:2", "Must Reject Forged Image Ownership")
+            ),
+            ScreenSyncError,
+            "generated image ownership",
+        )
+    finally:
+        screen_a_image[OWNERSHIP_KEY] = screen_a_image_ownership
+
+    superseded_image_pointer = _image(screen_a).as_pointer()
+    source_image = _image(source)
+    source_image_pointer = source_image.as_pointer() if source_image is not None else None
+    source_dimensions = _dimensions(source)
+    identity_keys = (
+        "screen_sync_file_key",
+        "screen_sync_node_id",
+        "screen_sync_generated_by",
+    )
+    source_identity = {key: source.get(key) for key in identity_keys}
+    unrelated = bpy.data.objects.new("Unrelated Figma Collision", None)
+    source.users_collection[0].objects.link(unrelated)
+    source["screen_sync_file_key"] = "file-a"
+    source["screen_sync_node_id"] = "1:2"
+    source["screen_sync_generated_by"] = "figma_screen_sync"
+    unrelated["screen_sync_file_key"] = "file-a"
+    unrelated["screen_sync_node_id"] = "1:2"
+    try:
+        collision_updated_screen_a = create_or_update_screen(
+            _payload("1:2", "Primary Screen Collision")
+        )
+    finally:
+        _restore_properties(source, source_identity)
+        _remove_test_object(unrelated)
+    if collision_updated_screen_a != screen_a:
+        raise AssertionError("Generated screen lookup selected a template or unrelated object")
+    if _dimensions(source) != source_dimensions:
+        raise AssertionError("Template dimensions changed during generated screen update")
+    source_image = _image(source)
+    if (source_image.as_pointer() if source_image is not None else None) != source_image_pointer:
+        raise AssertionError("Template image changed during generated screen update")
+    if any(image.as_pointer() == superseded_image_pointer for image in bpy.data.images):
+        raise AssertionError("Superseded generated image was not removed")
+
+    duplicate_screen = screen_a.copy()
+    duplicate_mesh = screen_a.data.copy()
+    duplicate_screen.data = duplicate_mesh
+    source.users_collection[0].objects.link(duplicate_screen)
+    try:
+        _assert_raises(
+            lambda: create_or_update_screen(_payload("1:2", "Duplicate Identity")),
+            ScreenSyncError,
+            "duplicate generated Figma identity",
+        )
+    finally:
+        _remove_test_object(duplicate_screen)
+
+    inventory_before_rollback = _inventory()
+    original_activate = screen_service._activate
+
+    def fail_after_datablock_creation(_screen):
+        raise RuntimeError("controlled activation failure")
+
+    screen_service._activate = fail_after_datablock_creation
+    try:
+        _assert_raises(
+            lambda: create_or_update_screen(_payload("1:4", "Rollback Screen")),
+            RuntimeError,
+            "controlled activation failure",
+        )
+    finally:
+        screen_service._activate = original_activate
+    inventory_after_rollback = _inventory()
+    if inventory_after_rollback != inventory_before_rollback:
+        differences = {
+            kind: {
+                "added": [
+                    (datablock.name, datablock.users)
+                    for datablock in getattr(bpy.data, kind)
+                    if datablock.as_pointer()
+                    in inventory_after_rollback[kind] - inventory_before_rollback[kind]
+                ],
+                "removed": sorted(
+                    inventory_before_rollback[kind] - inventory_after_rollback[kind]
+                ),
+            }
+            for kind in inventory_before_rollback
+            if inventory_after_rollback[kind] != inventory_before_rollback[kind]
+        }
+        raise AssertionError(f"Failed screen creation leaked datablocks: {differences}")
+
+    resized_payload_a = _payload(
+        "1:2",
+        "Primary Screen Revised",
+        width_px=640,
+        height_px=360,
+    )
+    updated_screen_a = create_or_update_screen(resized_payload_a)
+    if updated_screen_a != screen_a:
+        raise AssertionError("Figma update did not reuse the existing screen object")
+    width_mm, height_mm = _dimensions(screen_a)
+    _assert_close(width_mm, 101.6)
+    _assert_close(height_mm, 57.15)
+    updated_names = build_names("Primary Screen Revised", 640, 360, 101.6, 57.15)
+    if screen_a.name != updated_names.object_name:
+        raise AssertionError("Updated screen object name is stale")
+    if _material(screen_a).name != updated_names.material_name:
+        raise AssertionError("Updated screen material name is stale")
+    if _image(screen_a).name != updated_names.image_name:
+        raise AssertionError("Updated screen image name is stale")
+    if screen_a.get(GENERATED_MATERIAL_KEY) != _material(screen_a).name:
+        raise AssertionError("Updated material name metadata is stale")
+    if screen_a.get(GENERATED_IMAGE_KEY) != _image(screen_a).name:
+        raise AssertionError("Updated image name metadata is stale")
+    if screen_a.get(OWNERSHIP_KEY) != screen_a_ownership_id:
+        raise AssertionError("Normal update changed the screen ownership marker")
+    if _material(screen_a).get(OWNERSHIP_KEY) != screen_a_ownership_id:
+        raise AssertionError("Normal update changed material ownership")
+    if _image(screen_a).get(OWNERSHIP_KEY) != screen_a_ownership_id:
+        raise AssertionError("Normal update did not own the replacement image")
+
+    locked_payload_a = _payload(
+        "1:2",
+        "Primary Screen Locked",
+        width_px=1280,
+        height_px=720,
+    )
+    locked_screen_a = create_or_update_screen(locked_payload_a, lock_physical_size=True)
+    if locked_screen_a != screen_a:
+        raise AssertionError("Locked Figma update did not reuse the existing screen")
+    width_mm, height_mm = _dimensions(screen_a)
+    _assert_close(width_mm, 101.6)
+    _assert_close(height_mm, 57.15)
+    if not screen_a["screen_sync_lock_physical_size"]:
+        raise AssertionError("Locked Figma screen did not persist its size lock")
+
+    local_screen = import_local_image(str(IMAGE_FIXTURE))
+    if local_screen == source:
+        raise AssertionError("Local image import returned the source object")
+    width_mm, height_mm = _dimensions(local_screen)
+    _assert_close(width_mm, 50.8)
+    _assert_close(height_mm, 28.575)
+    if not _image(local_screen).packed_file:
+        raise AssertionError("Imported local image must be packed")
+
+    saved_screen_name = screen_a.name
+    descriptor, output_name = tempfile.mkstemp(prefix="screen-sync-task-3-", suffix=".blend")
+    os.close(descriptor)
+    output_path = Path(output_name)
+    try:
+        save_result = bpy.ops.wm.save_as_mainfile(
+            filepath=str(output_path),
+            check_existing=False,
+        )
+        if "FINISHED" not in save_result:
+            raise AssertionError(f"Save operator did not finish: {save_result}")
+        if output_path.stat().st_size <= 1024:
+            raise AssertionError("Saved blend file is unexpectedly small")
+        bpy.ops.wm.open_mainfile(filepath=str(output_path))
+        reopened_screen = bpy.data.objects.get(saved_screen_name)
+        if reopened_screen is None:
+            raise AssertionError("Saved blend file is missing the generated screen")
+        reopened_image = _image(reopened_screen)
+        if reopened_image is None or not reopened_image.packed_file:
+            raise AssertionError("Reopened generated image is not packed")
+        if fixture_path.stat().st_mtime_ns != fixture_mtime_ns:
+            raise AssertionError("Integration modified the supplied source blend file")
+    finally:
+        output_path.unlink(missing_ok=True)
+
+    print("SCREEN_SYNC_BLENDER_INTEGRATION_PASS")
+
+
+if __name__ == "__main__":
+    main()

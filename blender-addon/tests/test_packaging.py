@@ -1,0 +1,85 @@
+import subprocess
+import unittest
+from pathlib import Path
+from zipfile import ZipFile
+
+
+SCREEN_SYNC_ROOT = Path(__file__).resolve().parents[2]
+PACKAGE_SCRIPT = SCREEN_SYNC_ROOT / "blender-addon" / "package-addon.sh"
+DIST_DIR = SCREEN_SYNC_ROOT / "dist"
+BLENDER_ADDON_ARCHIVE = DIST_DIR / "figma-screen-sync-blender-0.1.0.zip"
+FIGMA_SOURCE_ARCHIVE = (
+    DIST_DIR / "figma-screen-sync-figma-development-source-0.1.0.zip"
+)
+LEGACY_FIGMA_ARCHIVE = DIST_DIR / "figma-screen-sync-figma-0.1.0.zip"
+README = SCREEN_SYNC_ROOT / "README.md"
+EXPECTED_BLENDER_ADDON_ARCHIVE = [
+    "figma_screen_sync/__init__.py",
+    "figma_screen_sync/bridge.py",
+    "figma_screen_sync/constants.py",
+    "figma_screen_sync/conversion.py",
+    "figma_screen_sync/models.py",
+    "figma_screen_sync/naming.py",
+    "figma_screen_sync/operators.py",
+    "figma_screen_sync/panel.py",
+    "figma_screen_sync/protocol.py",
+    "figma_screen_sync/screen_service.py",
+    "figma_screen_sync/template_resources.py",
+    "figma_screen_sync/resources/screen_creator_library.blend",
+]
+EXPECTED_FIGMA_SOURCE_ARCHIVE = ["manifest.json", "code.js", "protocol.js", "ui.html"]
+
+
+class PackagingTests(unittest.TestCase):
+    def test_packager_creates_exact_release_archives(self):
+        subprocess.run(
+            [str(PACKAGE_SCRIPT)],
+            cwd="/private/tmp",
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertTrue(BLENDER_ADDON_ARCHIVE.is_file())
+        self.assertTrue(FIGMA_SOURCE_ARCHIVE.is_file())
+        self.assertFalse(LEGACY_FIGMA_ARCHIVE.exists())
+        with ZipFile(BLENDER_ADDON_ARCHIVE) as archive:
+            self.assertEqual(
+                archive.namelist(), sorted(EXPECTED_BLENDER_ADDON_ARCHIVE)
+            )
+        with ZipFile(FIGMA_SOURCE_ARCHIVE) as archive:
+            self.assertEqual(archive.namelist(), EXPECTED_FIGMA_SOURCE_ARCHIVE)
+
+    def test_readme_does_not_claim_placeholder_bundle_is_organization_installable(self):
+        readme = README.read_text(encoding="utf-8")
+
+        self.assertIn(FIGMA_SOURCE_ARCHIVE.name, readme)
+        self.assertIn(
+            "This source bundle is not organization-installable while the placeholder ID remains.",
+            readme,
+        )
+        self.assertNotIn(
+            "`figma-screen-sync-figma-0.1.0.zip`",
+            readme,
+        )
+        self.assertIn("`POST /v1/session/close`", readme)
+        self.assertIn(
+            "Figma clears its local connection state even when Blender cannot be reached",
+            readme,
+        )
+
+    def test_readme_documents_blank_file_template_initialization_and_recovery(self):
+        readme = README.read_text(encoding="utf-8")
+
+        self.assertIn("works in blank Blender files", readme)
+        self.assertIn("Start Figma Connection or Import PNG/JPG", readme)
+        self.assertIn("Screen Sync Resources", readme)
+        self.assertIn("editable `ScreenCreator_Base`", readme)
+        self.assertIn("Restore Bundled Template", readme)
+        self.assertIn("backups", readme)
+        self.assertIn("Bundled template version: `1.0.0`", readme)
+        self.assertIn("do not need to open `ScreenTool_v01c.blend`", readme)
+
+
+if __name__ == "__main__":
+    unittest.main()

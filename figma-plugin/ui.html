@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Figma Screen Sync</title>
+    <style>
+      :root {
+        color: #1d1d1f;
+        font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+
+      * { box-sizing: border-box; }
+
+      body {
+        margin: 0;
+        background: #ffffff;
+        font-size: 12px;
+      }
+
+      main {
+        display: grid;
+        gap: 12px;
+        padding: 16px;
+      }
+
+      .card {
+        border: 1px solid #e5e5e5;
+        border-radius: 8px;
+        padding: 12px;
+      }
+
+      .status-card {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        background: #f8f8f8;
+      }
+
+      .eyebrow, .label {
+        color: #6a6a6a;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        text-transform: uppercase;
+      }
+
+      h1, h2, p { margin: 0; }
+
+      h1 {
+        margin-top: 3px;
+        font-size: 14px;
+        font-weight: 600;
+      }
+
+      h2 { font-size: 13px; }
+
+      .status {
+        border-radius: 999px;
+        padding: 5px 8px;
+        background: #e8e8e8;
+        color: #555555;
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      .status.connected {
+        background: #d9f7e6;
+        color: #137a43;
+      }
+
+      .status.connecting {
+        background: #fff2c7;
+        color: #7c5a00;
+      }
+
+      .frame-details {
+        display: grid;
+        gap: 5px;
+        margin-top: 8px;
+      }
+
+      .frame-name { font-weight: 600; }
+
+      .muted { color: #6a6a6a; }
+
+      .controls {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+        margin-top: 8px;
+      }
+
+      button {
+        min-height: 32px;
+        border: 1px solid #d5d5d5;
+        border-radius: 6px;
+        background: #ffffff;
+        color: #1d1d1f;
+        cursor: pointer;
+        font: inherit;
+        font-weight: 600;
+      }
+
+      button:hover:not(:disabled) { background: #f4f4f4; }
+
+      button:disabled {
+        cursor: default;
+        opacity: 0.5;
+      }
+
+      .scale-button[aria-pressed="true"] {
+        border-color: #0d99ff;
+        background: #e6f4ff;
+        color: #0070c9;
+      }
+
+      .button-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+
+      .primary {
+        border-color: #0d99ff;
+        background: #0d99ff;
+        color: #ffffff;
+      }
+
+      .primary:hover:not(:disabled) { background: #007be5; }
+
+      .feedback {
+        min-height: 32px;
+        border-radius: 6px;
+        padding: 8px;
+        background: #f8f8f8;
+        color: #555555;
+        line-height: 16px;
+      }
+
+      .feedback.error {
+        background: #fff0f0;
+        color: #b42318;
+      }
+
+      .feedback:empty { display: none; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section class="card status-card" aria-label="Blender connection">
+        <div>
+          <p class="eyebrow">Blender</p>
+          <h1>Local Screen Sync</h1>
+        </div>
+        <span id="connection-status" class="status">Disconnected</span>
+      </section>
+
+      <section class="card" aria-labelledby="selection-title">
+        <h2 id="selection-title">Selected frame</h2>
+        <div class="frame-details">
+          <span id="frame-name" class="frame-name">No supported frame selected</span>
+          <span id="frame-dimensions" class="muted">Choose a frame, component, instance, or section.</span>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="scale-title">
+        <p id="scale-title" class="label">Texture scale</p>
+        <div class="controls" role="group" aria-labelledby="scale-title">
+          <button class="scale-button" type="button" data-scale="1" aria-pressed="true">1x</button>
+          <button class="scale-button" type="button" data-scale="2" aria-pressed="false">2x</button>
+          <button class="scale-button" type="button" data-scale="4" aria-pressed="false">4x</button>
+        </div>
+      </section>
+
+      <div class="button-row">
+        <button id="connect-button" type="button">Connect to Blender</button>
+        <button id="disconnect-button" type="button">Disconnect</button>
+      </div>
+      <button id="send-button" class="primary" type="button">Send to Blender</button>
+      <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+    </main>
+
+    <script>
+      const BRIDGE_BASE_URL = "http://localhost:38461/v1";
+      const REQUEST_TIMEOUT_MS = 3000;
+      const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+      const state = {
+        exportScale: 1,
+        metadata: null,
+        sessionToken: null,
+        isBusy: false,
+        isConnecting: false,
+        feedback: "",
+        feedbackType: "progress",
+        nextRequestNumber: 0,
+        latestInspectRequestId: null,
+        activeExport: null,
+      };
+
+      const elements = {
+        connectionStatus: document.getElementById("connection-status"),
+        frameName: document.getElementById("frame-name"),
+        frameDimensions: document.getElementById("frame-dimensions"),
+        connectButton: document.getElementById("connect-button"),
+        disconnectButton: document.getElementById("disconnect-button"),
+        sendButton: document.getElementById("send-button"),
+        feedback: document.getElementById("feedback"),
+        scaleButtons: Array.from(document.querySelectorAll(".scale-button")),
+      };
+
+      function postPluginMessage(pluginMessage) {
+        parent.postMessage({ pluginMessage }, "*");
+      }
+
+      function nextRequestId() {
+        state.nextRequestNumber += 1;
+        return `request-${state.nextRequestNumber}`;
+      }
+
+      function userFacingError(message, status, connectionFailure = false) {
+        const error = new Error(message);
+        error.userFacing = true;
+        error.status = status;
+        error.connectionFailure = connectionFailure;
+        return error;
+      }
+
+      function actionableMessage(error, operation) {
+        if (error?.userFacing) {
+          return error.message;
+        }
+
+        if (error?.name === "AbortError") {
+          return "Blender did not respond within 3 seconds. Start Blender's Screen Sync bridge and try again.";
+        }
+
+        if (error?.status === 400) {
+          return "Blender rejected the request. Re-select the frame and try again.";
+        }
+
+        if (error?.status === 401) {
+          return "Blender session expired. Reconnect to Blender, then resend.";
+        }
+
+        if (error?.status === 413) {
+          return "The PNG exceeds Blender's 32 MB limit. Choose a lower texture scale and try again.";
+        }
+
+        if (error?.status >= 500) {
+          return "Blender bridge is unavailable. Start Blender's Screen Sync bridge and try again.";
+        }
+
+        return `Could not ${operation}. Check that Blender's Screen Sync bridge is running and try again.`;
+      }
+
+      function toPngBytes(imageBytes) {
+        try {
+          return imageBytes instanceof Uint8Array
+            ? imageBytes
+            : new Uint8Array(imageBytes);
+        } catch {
+          throw userFacingError("Figma did not return valid PNG bytes. Re-select the frame and try again.");
+        }
+      }
+
+      function encodePngBase64(imageBytes) {
+        const pngBytes = toPngBytes(imageBytes);
+        if (pngBytes.byteLength > MAX_IMAGE_BYTES) {
+          return Promise.reject(
+            userFacingError("PNG exceeds the 32 MB limit. Choose a lower texture scale."),
+          );
+        }
+
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => {
+            reject(userFacingError("Could not encode the PNG for Blender. Try a lower texture scale."));
+          };
+          reader.onabort = reader.onerror;
+          reader.onload = () => {
+            if (typeof reader.result !== "string") {
+              reject(userFacingError("Could not encode the PNG for Blender. Try a lower texture scale."));
+              return;
+            }
+
+            const separator = reader.result.indexOf(",");
+            if (separator < 0) {
+              reject(userFacingError("Could not encode the PNG for Blender. Try a lower texture scale."));
+              return;
+            }
+
+            resolve(reader.result.slice(separator + 1));
+          };
+
+          try {
+            reader.readAsDataURL(new Blob([pngBytes], { type: "image/png" }));
+          } catch {
+            reject(userFacingError("Could not encode the PNG for Blender. Try a lower texture scale."));
+          }
+        });
+      }
+
+      function buildScreenRequest(metadata, exportScale, imageBase64, sessionToken) {
+        return {
+          sessionToken,
+          source: {
+            kind: "figma",
+            fileKey: metadata.fileKey,
+            nodeId: metadata.nodeId,
+            frameName: metadata.frameName,
+          },
+          widthPx: metadata.widthPx,
+          heightPx: metadata.heightPx,
+          exportScale,
+          imageBase64,
+        };
+      }
+
+      async function requestJson(path, options, operation) {
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+        try {
+          const response = await fetch(`${BRIDGE_BASE_URL}${path}`, {
+            ...options,
+            headers: {
+              "Content-Type": "application/json",
+              ...options.headers,
+            },
+            signal: controller.signal,
+          });
+          let payload = {};
+
+          try {
+            payload = await response.json();
+          } catch {
+            payload = {};
+          }
+
+          if (!response.ok) {
+            const error = new Error();
+            error.status = response.status;
+            throw error;
+          }
+
+          return payload;
+        } catch (error) {
+          const connectionFailure = error?.status === 401
+            || error?.name === "AbortError"
+            || typeof error?.status !== "number";
+          throw userFacingError(
+            actionableMessage(error, operation),
+            error?.status,
+            connectionFailure,
+          );
+        } finally {
+          window.clearTimeout(timeout);
+        }
+      }
+
+      function setFeedback(message, feedbackType) {
+        state.feedback = message;
+        state.feedbackType = feedbackType;
+        render();
+      }
+
+      function formatLogicalDimension(value) {
+        return Number.isInteger(value) ? String(value) : String(value);
+      }
+
+      function render() {
+        const isConnected = Boolean(state.sessionToken);
+        const statusText = state.isConnecting
+          ? "Connecting"
+          : isConnected
+            ? "Connected"
+            : "Disconnected";
+
+        elements.connectionStatus.textContent = statusText;
+        elements.connectionStatus.className = `status ${statusText.toLowerCase()}`;
+        elements.frameName.textContent = state.metadata
+          ? state.metadata.frameName
+          : "No supported frame selected";
+        elements.frameDimensions.textContent = state.metadata
+          ? `${formatLogicalDimension(state.metadata.logicalWidth)} × ${formatLogicalDimension(state.metadata.logicalHeight)} px`
+          : "Choose a frame, component, instance, or section.";
+        elements.connectButton.disabled = state.isBusy || isConnected;
+        elements.disconnectButton.disabled = state.isBusy || !isConnected;
+        elements.sendButton.disabled = state.isBusy
+          || !isConnected
+          || !state.metadata
+          || !state.metadata.fileKey;
+        elements.feedback.textContent = state.feedback;
+        elements.feedback.className = state.feedback
+          ? `feedback ${state.feedbackType === "error" ? "error" : ""}`
+          : "feedback";
+
+        for (const button of elements.scaleButtons) {
+          button.setAttribute(
+            "aria-pressed",
+            String(Number(button.dataset.scale) === state.exportScale),
+          );
+          button.disabled = state.isBusy;
+        }
+      }
+
+      function requestInspection() {
+        const requestId = nextRequestId();
+        state.latestInspectRequestId = requestId;
+        postPluginMessage({ type: "inspect-selection", requestId });
+      }
+
+      async function connectToBlender() {
+        if (state.isBusy || state.sessionToken) {
+          return;
+        }
+
+        state.isBusy = true;
+        state.isConnecting = true;
+        setFeedback("Checking the local Blender bridge…", "progress");
+
+        try {
+          await requestJson("/health", { method: "GET" }, "connect to Blender");
+          setFeedback("Opening a Blender session…", "progress");
+          const session = await requestJson("/session", { method: "POST" }, "open a Blender session");
+
+          if (typeof session.sessionToken !== "string" || !session.sessionToken) {
+            throw userFacingError("Blender did not return a session token. Disconnect and connect again.");
+          }
+
+          state.sessionToken = session.sessionToken;
+          setFeedback("Connected to Blender.", "progress");
+        } catch (error) {
+          state.sessionToken = null;
+          setFeedback(actionableMessage(error, "connect to Blender"), "error");
+        } finally {
+          state.isBusy = false;
+          state.isConnecting = false;
+          render();
+        }
+      }
+
+      async function disconnectFromBlender() {
+        if (state.isBusy || !state.sessionToken) {
+          return;
+        }
+
+        const sessionToken = state.sessionToken;
+        let warning = "";
+        state.isBusy = true;
+        state.isConnecting = false;
+        setFeedback("Closing the Blender session…", "progress");
+
+        try {
+          const response = await requestJson(
+            "/session/close",
+            {
+              method: "POST",
+              body: JSON.stringify({ sessionToken }),
+            },
+            "disconnect from Blender",
+          );
+          if (response.status !== "disconnected") {
+            warning = "Disconnected locally, but Blender did not confirm that the session closed.";
+          }
+        } catch (error) {
+          warning = error?.status === 401
+            ? "Disconnected locally. The Blender session was already closed or expired."
+            : error?.connectionFailure
+              ? "Disconnected locally, but Blender could not be reached. Its session may remain active until it expires or the bridge stops."
+              : "Disconnected locally, but Blender did not confirm that the session closed.";
+        } finally {
+          state.sessionToken = null;
+          state.activeExport = null;
+          state.isBusy = false;
+          state.isConnecting = false;
+          setFeedback(
+            warning || "Disconnected from Blender.",
+            warning ? "error" : "progress",
+          );
+        }
+      }
+
+      function sendToBlender() {
+        if (state.isBusy || state.activeExport) {
+          return;
+        }
+
+        if (!state.sessionToken) {
+          setFeedback("Connect to Blender before sending a screen.", "error");
+          return;
+        }
+
+        if (!state.metadata) {
+          setFeedback("Select one frame before sending to Blender.", "error");
+          return;
+        }
+
+        if (!state.metadata.fileKey) {
+          setFeedback(
+            "Figma file key unavailable. Install this as a private or development plugin, then reopen the file.",
+            "error",
+          );
+          return;
+        }
+
+        const requestId = nextRequestId();
+        state.isBusy = true;
+        state.activeExport = {
+          requestId,
+          expectedNodeId: state.metadata.nodeId,
+          phase: "exporting",
+        };
+        setFeedback("Exporting the selected Figma frame…", "progress");
+        postPluginMessage({
+          type: "export-selection",
+          requestId,
+          expectedNodeId: state.metadata.nodeId,
+          exportScale: state.exportScale,
+        });
+      }
+
+      async function uploadExport(message, activeExport) {
+        try {
+          setFeedback("Encoding PNG for Blender…", "progress");
+          const imageBase64 = await encodePngBase64(message.imageBytes);
+          setFeedback("Uploading the texture to Blender…", "progress");
+          const request = buildScreenRequest(
+            message.metadata,
+            message.exportScale,
+            imageBase64,
+            state.sessionToken,
+          );
+          const response = await requestJson(
+            "/screens",
+            {
+              method: "POST",
+              body: JSON.stringify(request),
+            },
+            "send the screen to Blender",
+          );
+
+          if (response.status === "queued") {
+            setFeedback("Screen queued for Blender import.", "progress");
+          } else {
+            setFeedback("Screen sent to Blender.", "progress");
+          }
+        } catch (error) {
+          if (error?.connectionFailure) {
+            state.sessionToken = null;
+            state.isConnecting = false;
+          }
+          const message = error?.status === 401
+            ? actionableMessage(error, "send the screen to Blender")
+            : error?.connectionFailure
+              ? "Connection to Blender was lost. Start Blender's Screen Sync bridge, reconnect, then resend."
+              : actionableMessage(error, "send the screen to Blender");
+          setFeedback(message, "error");
+        } finally {
+          if (state.activeExport?.requestId === activeExport.requestId) {
+            state.activeExport = null;
+            state.isBusy = false;
+            render();
+          }
+        }
+      }
+
+      elements.connectButton.addEventListener("click", () => {
+        void connectToBlender();
+      });
+      elements.disconnectButton.addEventListener("click", () => {
+        void disconnectFromBlender();
+      });
+      elements.sendButton.addEventListener("click", sendToBlender);
+      for (const button of elements.scaleButtons) {
+        button.addEventListener("click", () => {
+          if (!state.isBusy) {
+            state.exportScale = Number(button.dataset.scale);
+            render();
+          }
+        });
+      }
+
+      window.onmessage = (event) => {
+        const message = event.data.pluginMessage;
+        if (!message) {
+          return;
+        }
+
+        if (message.type === "selection-changed") {
+          state.metadata = null;
+          setFeedback("Selection changed. Inspecting the new frame…", "progress");
+          requestInspection();
+          return;
+        }
+
+        if (message.type === "selection-inspected") {
+          if (message.requestId !== state.latestInspectRequestId) {
+            return;
+          }
+
+          state.metadata = message.metadata;
+          if (message.metadata.fileKey) {
+            setFeedback("Selection ready to send.", "progress");
+          } else {
+            setFeedback(
+              "Figma file key unavailable. Install this as a private or development plugin, then reopen the file.",
+              "error",
+            );
+          }
+          return;
+        }
+
+        if (message.type === "selection-exported") {
+          const activeExport = state.activeExport;
+          if (
+            !activeExport
+            || activeExport.phase !== "exporting"
+            || message.requestId !== activeExport.requestId
+            || message.metadata?.nodeId !== activeExport.expectedNodeId
+          ) {
+            return;
+          }
+
+          activeExport.phase = "uploading";
+          void uploadExport(message, activeExport);
+          return;
+        }
+
+        if (message.type === "selection-error") {
+          const activeExport = state.activeExport;
+          if (activeExport?.requestId === message.requestId) {
+            state.activeExport = null;
+            state.isBusy = false;
+            setFeedback(actionableMessage(userFacingError(message.message), "export the frame"), "error");
+            return;
+          }
+
+          if (message.requestId === state.latestInspectRequestId) {
+            state.metadata = null;
+            setFeedback(actionableMessage(userFacingError(message.message), "inspect the selection"), "error");
+          }
+        }
+      };
+
+      render();
+      requestInspection();
+    </script>
+  </body>
+</html>

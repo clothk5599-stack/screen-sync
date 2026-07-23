@@ -1,0 +1,14 @@
+{
+  "name": "Figma Screen Sync",
+  "id": "figma-screen-sync-local-dev",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "enablePrivatePluginApi": true,
+  "networkAccess": {
+    "allowedDomains": ["http://localhost:38461"],
+    "reasoning": "Connects selected frames to the user's local Blender session."
+  }
+}

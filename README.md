@@ -1,0 +1,216 @@
+# Figma Screen Sync
+
+Figma Screen Sync turns a selected Figma frame into a physically sized Blender
+screen. It uses a local bridge and a 160 DPI design conversion.
+
+## Requirements
+
+- Blender 5.2. The automated integration test used Blender 5.2.0 LTS.
+- Figma desktop with permission to import a development/private plugin.
+- No starter Blender file is required: the add-on works in blank Blender files.
+
+## Release artifacts
+
+- `dist/figma-screen-sync-blender-0.1.0.zip` — Blender add-on archive. Its
+  archive root is `figma_screen_sync/`.
+- `dist/figma-screen-sync-figma-development-source-0.1.0.zip` — Figma
+  development/private-plugin source files: `manifest.json`, `code.js`,
+  `protocol.js`, and `ui.html`.
+
+Build both archives from the repository root:
+
+```bash
+screen-sync/blender-addon/package-addon.sh
+```
+
+The packager uses explicit file allowlists, removes Python caches from staging,
+normalizes staged timestamps and modes, and writes fixed archive entries.
+Re-running it with unchanged inputs produces byte-stable ZIP archives across
+different shell umasks.
+
+## Figma plugin ID and distribution sequence
+
+The checked-in `manifest.json` uses `figma-screen-sync-local-dev`, a
+local-development-only placeholder ID.
+
+This source bundle is not organization-installable while the placeholder ID remains.
+
+1. For local development, unzip the source bundle and import its manifest only
+   if Figma accepts the placeholder ID for a development plugin.
+2. For organization distribution, first create or register the plugin in Figma
+   for the target organization.
+3. Replace the manifest `id` with Figma's organization-assigned plugin ID.
+4. Rebuild the source bundle, then import and test that private/development
+   build in Figma.
+5. Publish it to the organization only after the private test succeeds.
+
+Do not distribute the checked-in placeholder ID as an organization plugin
+identity.
+
+## Installation
+
+### Blender add-on
+
+1. In Blender, open **Edit → Preferences → Add-ons**.
+2. Use **Install from Disk** and select
+   `figma-screen-sync-blender-0.1.0.zip`; do not unpack this archive first.
+3. Enable **Figma Screen Sync**.
+4. Open any existing or blank Blender file; you do not need to open `ScreenTool_v01c.blend`.
+5. In the 3D Viewport sidebar, open the **Screen Sync** tab.
+
+## Built-in screen template
+
+Bundled template version: `1.0.0`.
+
+The add-on automatically initializes the bundled screen template when you use
+**Start Figma Connection or Import PNG/JPG**. This works in a new General file,
+an empty file, or an existing scene.
+
+Initialization adds a visible **Screen Sync Resources** collection to the
+Outliner. It contains an editable `ScreenCreator_Base` object and its required
+materials, geometry nodes, and images. The source object is hidden from the
+viewport and renders so it does not appear as a working screen, but it remains
+available in the Outliner for users who need to modify it.
+
+If an exact local `ScreenCreator_Base` becomes incompatible with the bundled
+template, disconnect the bridge and select **Restore Bundled Template** in the
+Screen Sync panel. Restoration replaces the incompatible source with the
+bundled template and preserves the previous source as a uniquely named backup
+in **Screen Sync Resources**. These backups remain in the saved `.blend` file
+so custom work is not silently discarded.
+
+### Figma development plugin
+
+1. Unzip `figma-screen-sync-figma-development-source-0.1.0.zip` into a
+   persistent local folder.
+2. In Figma desktop, use **Plugins → Development → Import plugin from
+   manifest…** and choose that folder's `manifest.json`.
+
+This imports development source; it is not an organization installation.
+
+## Connect and send a frame
+
+1. In Blender's **Screen Sync** panel, select **Start Figma Connection**. The
+   status changes to **Waiting for Figma**.
+2. In Figma, run the imported development plugin and select exactly one frame,
+   component, instance, or section.
+3. Select **Connect to Blender**. The plugin and Blender should show a
+   connected state.
+4. Choose an export scale of **1x**, **2x**, or **4x**, then select **Send to
+   Blender**.
+
+The add-on creates or updates the screen identified by the Figma file and node
+ID. Sending a different frame creates a separate screen. Each generated screen
+has its own material and packed image datablock, so changes to one screen do
+not change another. Re-sending the same frame updates that screen and replaces
+its generated image. The object records the generated material name, generated
+image name, and one unique ownership marker shared by those owned datablocks.
+Updates stop safely if metadata is missing or forged, if `CID_Screen` has been
+reassigned, or if the generated material is shared with another object.
+
+Every successful bridge start creates a fresh temporary session token. A
+session expires after 30 minutes without a successful handshake or authenticated
+screen upload. Figma **Disconnect** sends authenticated
+`POST /v1/session/close` with the current token. Blender revokes that token,
+returns to **Waiting for Figma**, and clears queued work while leaving the
+loopback endpoint available for a new connection.
+Figma clears its local connection state even when Blender cannot be reached
+and warns that Blender may retain the session until it expires or the bridge
+stops.
+
+Blender **Disconnect**, disabling/reloading the add-on, or loading another
+`.blend` file invalidates the token, closes the endpoint, and clears queued work.
+
+## Local image import
+
+Use **Import PNG/JPG** in Blender's **Screen Sync** panel, then choose a local
+`.png`, `.jpg`, or `.jpeg` file. The image is packed into the generated
+Blender file. Local images create independent screens; the Figma physical-size
+lock does not apply to them. Importing also automatically initializes the
+built-in template when the current file does not yet contain it.
+
+## Physical sizing and export scale
+
+Screen dimensions use this conversion:
+
+```text
+millimeters = pixels × 25.4 / 160
+```
+
+Examples:
+
+| Pixel dimensions | Physical dimensions at 160 DPI |
+| --- | --- |
+| 1920 × 1080 | 304.8 × 171.45 mm |
+| 640 × 360 | 101.6 × 57.15 mm |
+| 320 × 180 | 50.8 × 28.575 mm |
+
+Figma export scale changes the texture resolution only. A 1920 × 1080 frame
+sent at 1x or 2x stays 304.8 × 171.45 mm in Blender.
+
+## Updating and locking size
+
+Re-send a resized Figma frame to update both its artwork and its physical size.
+To retain the existing physical dimensions while accepting new artwork, select
+the linked Figma screen in Blender, enable **Lock Physical Size**, and re-send
+the frame. The lock persists on that Figma-linked screen. Disable it before a
+future send to resume size updates.
+
+## Troubleshooting
+
+- **Cannot connect:** Start the Blender connection first. The bridge listens
+  only on `127.0.0.1:38461`; Blender and Figma must run on the same computer.
+- **Figma reports a network or CSP failure:** Import the manifest that contains
+  `networkAccess.allowedDomains` for `http://localhost:38461`. Re-import the
+  development plugin after changing its manifest or assigned ID. Confirm that
+  `localhost` resolves to the local machine and that another application is not
+  using port `38461`.
+- **Figma cannot send the selection:** Select exactly one supported node and
+  reconnect. A stale or 30-minute-inactive session is rejected with 401. Any
+  transport failure or 401 resets the plugin to **Disconnected**; start the
+  Blender bridge if needed, select **Connect to Blender**, then resend.
+- **Figma disconnect warns that Blender was unreachable:** The plugin is
+  disconnected locally, but Blender may retain the session until its 30-minute
+  inactivity limit or until the bridge stops. Reconnect when Blender is
+  reachable to establish a fresh token.
+- **Blender connection fails:** The template normally initializes automatically
+  in any file. If an existing exact `ScreenCreator_Base` is incompatible,
+  disconnect and select **Restore Bundled Template** to create a fresh source
+  while keeping a backup.
+- **Local import fails:** Choose a readable PNG, JPG, or JPEG with non-zero
+  pixel dimensions.
+
+To close only the current Figma session, select **Disconnect** in Figma. To stop
+the bridge, select **Disconnect** in Blender. Blender disconnect closes the
+local endpoint, invalidates its session token, and clears pending bridge work.
+Opening another `.blend` file performs the same cleanup before the new file
+loads.
+
+## Verification record
+
+### Automated checks
+
+| Check | Result |
+| --- | --- |
+| Python add-on tests | Passed: 29 tests, including authenticated session close, stale-token rejection, loopback bridge, and exact package allowlist coverage. |
+| Blender fixture integration | Passed with Blender 5.2.0 LTS using `--python-exit-code 1`; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` and covered blank-file initialization, restore backups, and save/reopen behavior. |
+| Bundled template library | Passed with Blender 5.2.0 LTS; output included `SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`. |
+| Package build | Passed from unrelated working directories under `umask 022` and `umask 077`; both archive pairs were byte-identical. |
+| ZIP integrity | Passed for both archives; `unzip -t` reported no errors, paths were safe, contents matched the exact allowlists, all archived files were mode `0644`, and no stale ZIP remained. |
+| Figma plugin Node tests | Passed: 21 tests with the bundled Codex Node runtime, including inline disconnect success and network-failure behavior. |
+
+Final archive SHA-256 values:
+
+```text
+fc24e0fc7d1ab62a9f3579af08612a9a8ddc605832bf8bd087ac1803111ea73a  figma-screen-sync-blender-0.1.0.zip
+ce4dcd9ec5ec9549ffd1fc6d6bd469f8837a0c71294a8f2360430336a7be0b42  figma-screen-sync-figma-development-source-0.1.0.zip
+```
+
+### Manual status and limitations
+
+- Live Figma desktop acceptance: pending and unclaimed.
+- Live Figma browser acceptance: pending and unclaimed.
+- The organization-assigned Figma plugin ID is still a distribution
+  prerequisite; the checked-in manifest ID remains local-development-only.
+- The bridge is intentionally local-only, so Figma and Blender must share the
+  same computer and port `38461` must be available.
