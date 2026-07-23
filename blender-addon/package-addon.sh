@@ -17,6 +17,7 @@ addon_files=(
   protocol.py
   screen_service.py
   template_resources.py
+  texture_storage.py
 )
 resource_files=(
   resources/screen_creator_library.blend

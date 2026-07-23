@@ -101,12 +101,17 @@ This imports development source; it is not an organization installation.
 
 The add-on creates or updates the screen identified by the Figma file and node
 ID. Sending a different frame creates a separate screen. Each generated screen
-has its own material and packed image datablock, so changes to one screen do
-not change another. Re-sending the same frame updates that screen and replaces
-its generated image. The object records the generated material name, generated
-image name, and one unique ownership marker shared by those owned datablocks.
-Updates stop safely if metadata is missing or forged, if `CID_Screen` has been
-reassigned, or if the generated material is shared with another object.
+has its own material and image datablock, so changes to one screen do not change
+another. **Send to Blender** automatically writes the received PNG into a
+`ScreenSync` folder beside the saved `.blend` file, loads it without opening a
+file picker, and ensures the generated screen is visible in the viewport and
+render. The external texture is also packed into the `.blend` file for
+portability. Re-sending the same frame updates that screen, replaces the PNG at
+its stable project-local path, and refreshes the packed image. The object
+records the generated material name, generated image name, and one unique
+ownership marker shared by those owned datablocks. Updates stop safely if
+metadata is missing or forged, if `CID_Screen` has been reassigned, or if the
+generated material is shared with another object.
 
 Every successful bridge start creates a fresh temporary session token. A
 session expires after 30 minutes without a successful handshake or authenticated
@@ -169,6 +174,9 @@ future send to resume size updates.
   reconnect. A stale or 30-minute-inactive session is rejected with 401. Any
   transport failure or 401 resets the plugin to **Disconnected**; start the
   Blender bridge if needed, select **Connect to Blender**, then resend.
+- **Blender asks for a saved project when sending from Figma:** Choose
+  **File → Save** and then resend. **Save the Blender file before sending from Figma**
+  so the add-on can create the project-local `ScreenSync` texture folder.
 - **Figma disconnect warns that Blender was unreachable:** The plugin is
   disconnected locally, but Blender may retain the session until its 30-minute
   inactivity limit or until the bridge stops. Reconnect when Blender is
@@ -192,8 +200,8 @@ loads.
 
 | Check | Result |
 | --- | --- |
-| Python add-on tests | Passed: 29 tests, including authenticated session close, stale-token rejection, loopback bridge, and exact package allowlist coverage. |
-| Blender fixture integration | Passed with Blender 5.2.0 LTS using `--python-exit-code 1`; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` and covered blank-file initialization, restore backups, and save/reopen behavior. |
+| Python add-on tests | Passed: 35 tests, including texture persistence, authenticated session close, stale-token rejection, loopback bridge, and exact package allowlist coverage. |
+| Blender fixture integration | Passed with Blender 5.2.0 LTS using `--python-exit-code 1`; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` and covered project-local packed textures, generated-screen visibility, blank-file initialization, restore backups, and save/reopen behavior. |
 | Bundled template library | Passed with Blender 5.2.0 LTS; output included `SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`. |
 | Package build | Passed from unrelated working directories under `umask 022` and `umask 077`; both archive pairs were byte-identical. |
 | ZIP integrity | Passed for both archives; `unzip -t` reported no errors, paths were safe, contents matched the exact allowlists, all archived files were mode `0644`, and no stale ZIP remained. |
@@ -202,7 +210,7 @@ loads.
 Final archive SHA-256 values:
 
 ```text
-fc24e0fc7d1ab62a9f3579af08612a9a8ddc605832bf8bd087ac1803111ea73a  figma-screen-sync-blender-0.1.0.zip
+1b6f7be6d2a8a873a0f1978d18d2820db576220a7e20b52f7b17ac6ddeb28622  figma-screen-sync-blender-0.1.0.zip
 ce4dcd9ec5ec9549ffd1fc6d6bd469f8837a0c71294a8f2360430336a7be0b42  figma-screen-sync-figma-development-source-0.1.0.zip
 ```
 

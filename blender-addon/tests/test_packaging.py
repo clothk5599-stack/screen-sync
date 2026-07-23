@@ -25,6 +25,7 @@ EXPECTED_BLENDER_ADDON_ARCHIVE = [
     "figma_screen_sync/protocol.py",
     "figma_screen_sync/screen_service.py",
     "figma_screen_sync/template_resources.py",
+    "figma_screen_sync/texture_storage.py",
     "figma_screen_sync/resources/screen_creator_library.blend",
 ]
 EXPECTED_FIGMA_SOURCE_ARCHIVE = ["manifest.json", "code.js", "protocol.js", "ui.html"]
@@ -79,6 +80,14 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("backups", readme)
         self.assertIn("Bundled template version: `1.0.0`", readme)
         self.assertIn("do not need to open `ScreenTool_v01c.blend`", readme)
+
+    def test_readme_documents_automatic_project_texture_storage(self):
+        readme = README.read_text(encoding="utf-8")
+
+        self.assertIn("`ScreenSync` folder beside the saved `.blend` file", readme)
+        self.assertIn("also packed into the `.blend` file", readme)
+        self.assertIn("Save the Blender file before sending from Figma", readme)
+        self.assertIn("generated screen is visible", readme)
 
 
 if __name__ == "__main__":
