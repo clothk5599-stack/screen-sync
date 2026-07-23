@@ -48,6 +48,13 @@ def _teardown_previous_module_instance() -> None:
     ):
         bpy.app.handlers.load_pre.remove(previous_load_handler)
 
+    previous_exit_handler = globals().get("_exit_pre_handler")
+    if (
+        callable(previous_exit_handler)
+        and previous_exit_handler in bpy.app.handlers.exit_pre
+    ):
+        bpy.app.handlers.exit_pre.remove(previous_exit_handler)
+
     previous_unregister_properties = globals().get("_unregister_scene_properties")
     if callable(previous_unregister_properties):
         previous_unregister_properties()
@@ -92,6 +99,14 @@ def stop_bridge() -> None:
 @persistent
 def _load_pre_handler(_unused) -> None:
     stop_bridge()
+
+
+@persistent
+def _exit_pre_handler(_unused) -> None:
+    try:
+        stop_bridge()
+    except Exception:
+        pass
 
 
 def _active_linked_screen():
@@ -259,6 +274,16 @@ def _unregister_load_handler() -> None:
         bpy.app.handlers.load_pre.remove(_load_pre_handler)
 
 
+def _register_exit_handler() -> None:
+    if _exit_pre_handler not in bpy.app.handlers.exit_pre:
+        bpy.app.handlers.exit_pre.append(_exit_pre_handler)
+
+
+def _unregister_exit_handler() -> None:
+    if bpy is not None and _exit_pre_handler in bpy.app.handlers.exit_pre:
+        bpy.app.handlers.exit_pre.remove(_exit_pre_handler)
+
+
 def register() -> None:
     global _registered
     if bpy is None:
@@ -273,9 +298,11 @@ def register() -> None:
             registered_classes.append(class_type)
         _register_scene_properties()
         _register_load_handler()
+        _register_exit_handler()
         _register_timer()
     except Exception:
         _unregister_timer()
+        _unregister_exit_handler()
         _unregister_load_handler()
         _unregister_scene_properties()
         for class_type in reversed(registered_classes):
@@ -292,6 +319,7 @@ def unregister() -> None:
         _registered = False
         return
     _unregister_timer()
+    _unregister_exit_handler()
     _unregister_load_handler()
     _unregister_scene_properties()
     for class_type in reversed(_CLASSES):

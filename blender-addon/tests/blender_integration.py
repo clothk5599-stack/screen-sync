@@ -2545,12 +2545,20 @@ class _PanelLayout:
         self.operations.append(("prop", property_name))
 
 
-def _assert_unregistered_addon_state(addon, timer, load_handler=None):
+def _assert_unregistered_addon_state(
+    addon,
+    timer,
+    load_handler=None,
+    exit_handler=None,
+):
     if bpy.app.timers.is_registered(timer):
         raise AssertionError("Add-on cleanup left a persistent timer registered")
     handler = load_handler or getattr(addon, "_load_pre_handler", None)
     if handler is not None and handler in bpy.app.handlers.load_pre:
         raise AssertionError("Add-on cleanup left a load_pre handler registered")
+    handler = exit_handler or getattr(addon, "_exit_pre_handler", None)
+    if handler is not None and handler in bpy.app.handlers.exit_pre:
+        raise AssertionError("Add-on cleanup left an exit_pre handler registered")
     if getattr(bpy.types, "SCREEN_SYNC_PT_main", None) is not None:
         raise AssertionError("Add-on cleanup left the panel registered")
     if getattr(bpy.types, "SCREEN_SYNC_OT_restore_template", None) is not None:
@@ -2579,6 +2587,23 @@ def _require_registered_load_handler(addon):
         )
     if not hasattr(handler, "_bpy_persistent"):
         raise AssertionError("Screen Sync load_pre handler is not persistent")
+    return handler
+
+
+def _require_registered_exit_handler(addon):
+    handler = getattr(addon, "_exit_pre_handler", None)
+    if not callable(handler):
+        raise AssertionError("Add-on is missing its persistent exit_pre handler")
+    registrations = sum(
+        registered_handler is handler
+        for registered_handler in bpy.app.handlers.exit_pre
+    )
+    if registrations != 1:
+        raise AssertionError(
+            f"Expected one Screen Sync exit_pre handler, received {registrations}"
+        )
+    if not hasattr(handler, "_bpy_persistent"):
+        raise AssertionError("Screen Sync exit_pre handler is not persistent")
     return handler
 
 
@@ -2850,11 +2875,14 @@ def _assert_addon_registration_and_lifecycle():
             raise AssertionError("Missing persistent Screen Sync main-thread timer")
         timer = addon._main_thread_timer
         load_handler = _require_registered_load_handler(addon)
+        exit_handler = _require_registered_exit_handler(addon)
         addon.register()
         if not bpy.app.timers.is_registered(timer):
             raise AssertionError("Repeated registration removed the timer")
         if _require_registered_load_handler(addon) is not load_handler:
             raise AssertionError("Repeated registration replaced the load_pre handler")
+        if _require_registered_exit_handler(addon) is not exit_handler:
+            raise AssertionError("Repeated registration replaced the exit_pre handler")
         import_operator = bpy.ops.screen_sync.import_image.get_rna_type()
         if import_operator.properties["filter_glob"].default != "*.png;*.jpg;*.jpeg":
             raise AssertionError("Local image operator is missing the required file filter")
@@ -2931,6 +2959,31 @@ def _assert_addon_registration_and_lifecycle():
         restart_after_load = bpy.ops.screen_sync.start_bridge()
         if "FINISHED" not in restart_after_load or not addon.is_bridge_running():
             raise AssertionError("Bridge did not restart after simulated file load")
+
+        server_thread = controller._thread
+        exit_handler(None)
+        if addon.is_bridge_running() or controller._server is not None:
+            raise AssertionError("exit_pre left the bridge running")
+        if server_thread is not None and server_thread.is_alive():
+            raise AssertionError("exit_pre left the server thread alive")
+        if controller._session_token is not None or controller.pop_payload() is not None:
+            raise AssertionError("exit_pre retained session or queued work")
+        exit_handler(None)
+        if addon.is_bridge_running():
+            raise AssertionError("Repeated exit_pre changed stopped state")
+
+        original_stop_bridge = addon.stop_bridge
+        addon.stop_bridge = lambda: (_ for _ in ()).throw(
+            RuntimeError("controlled exit cleanup failure")
+        )
+        try:
+            exit_handler(None)
+        finally:
+            addon.stop_bridge = original_stop_bridge
+
+        restart_after_exit = bpy.ops.screen_sync.start_bridge()
+        if "FINISHED" not in restart_after_exit or not addon.is_bridge_running():
+            raise AssertionError("Bridge did not restart after simulated application exit")
 
         first_payload = _payload("timer:1", "Timer First")
         second_payload = _payload("timer:2", "Timer Second")
@@ -3032,19 +3085,28 @@ def _assert_addon_registration_and_lifecycle():
 
         old_timer = addon._main_thread_timer
         old_load_handler = addon._load_pre_handler
+        old_exit_handler = addon._exit_pre_handler
         old_controller = addon.get_bridge_controller()
         addon = importlib.reload(addon)
         if old_controller._is_running():
             raise AssertionError("Reload did not stop the prior bridge controller")
-        _assert_unregistered_addon_state(addon, old_timer, old_load_handler)
+        _assert_unregistered_addon_state(
+            addon,
+            old_timer,
+            old_load_handler,
+            old_exit_handler,
+        )
         addon.register()
         if not bpy.app.timers.is_registered(addon._main_thread_timer):
             raise AssertionError("Reloaded add-on did not register its timer")
         _require_registered_load_handler(addon)
+        _require_registered_exit_handler(addon)
         if bpy.app.timers.is_registered(old_timer):
             raise AssertionError("Reload left a duplicate prior timer callback")
         if old_load_handler in bpy.app.handlers.load_pre:
             raise AssertionError("Reload left a duplicate prior load_pre handler")
+        if old_exit_handler in bpy.app.handlers.exit_pre:
+            raise AssertionError("Reload left a duplicate prior exit_pre handler")
     finally:
         addon.unregister()
         bpy.data.scenes.remove(other_scene, do_unlink=True)
