@@ -20,7 +20,12 @@ from .constants import (
     SOURCE_OBJECT_NAME,
     WIDTH_SOCKET_ID,
 )
-from .screen_service import ScreenSyncError, import_local_image, validate_source_contract
+from .screen_service import (
+    ScreenSyncError,
+    import_local_image,
+    make_generated_screen_visible,
+    validate_source_contract,
+)
 from .template_resources import ensure_template_resources, restore_bundled_template
 
 
@@ -47,6 +52,7 @@ def place_generated_screen_in_active_scene(screen, scene) -> None:
     resource_collection = bpy.data.collections.get(RESOURCE_COLLECTION_NAME)
     if resource_collection is not None and screen.name in resource_collection.objects:
         resource_collection.objects.unlink(screen)
+    make_generated_screen_visible(screen, scene)
 
 
 def has_incompatible_exact_template_source() -> bool:

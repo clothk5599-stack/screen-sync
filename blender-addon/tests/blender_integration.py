@@ -291,6 +291,68 @@ def _assert_figma_textures_persist_beside_saved_blend():
             raise AssertionError("Reopened Figma texture is not packed")
 
 
+def _assert_generated_screen_visible(screen):
+    if screen.hide_viewport or screen.hide_render:
+        raise AssertionError("Generated screen inherited template hide flags")
+    for view_layer in bpy.context.scene.view_layers:
+        if screen.name in view_layer.objects and not screen.visible_get(
+            view_layer=view_layer
+        ):
+            raise AssertionError(f"Generated screen is hidden in {view_layer.name}")
+
+
+def _assert_generated_screen_visibility():
+    from figma_screen_sync.constants import (
+        RESOURCE_COLLECTION_NAME,
+        SOURCE_OBJECT_NAME,
+    )
+    from figma_screen_sync.operators import place_generated_screen_in_active_scene
+    from figma_screen_sync.screen_service import create_or_update_screen
+    from figma_screen_sync.template_resources import ensure_template_resources
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+
+    with tempfile.TemporaryDirectory(prefix="screen-sync-visibility-") as directory:
+        project_path = Path(directory) / "Project.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        screen = create_or_update_screen(
+            _payload("visible-1", "Visible Screen")
+        )
+        place_generated_screen_in_active_scene(screen, bpy.context.scene)
+        _assert_generated_screen_visible(screen)
+
+        screen.hide_viewport = True
+        screen.hide_render = True
+        screen.hide_set(True, view_layer=bpy.context.view_layer)
+        updated = create_or_update_screen(
+            _payload("visible-1", "Visible Screen Updated")
+        )
+        place_generated_screen_in_active_scene(updated, bpy.context.scene)
+        _assert_generated_screen_visible(updated)
+
+        source = bpy.data.objects[SOURCE_OBJECT_NAME]
+        if not source.hide_viewport or not source.hide_render:
+            raise AssertionError(
+                "Visibility normalization exposed the template source"
+            )
+        if (
+            bpy.context.view_layer.objects.active is not updated
+            or not updated.select_get()
+        ):
+            raise AssertionError(
+                "Updated generated screen is not active and selected"
+            )
+        resource_collection = bpy.data.collections[RESOURCE_COLLECTION_NAME]
+        if resource_collection.objects.get(updated.name) is updated:
+            raise AssertionError(
+                "Generated screen remains in template resources"
+            )
+
+
 def _assert_template_resource_blank_initialization():
     from figma_screen_sync.constants import (
         RESOURCE_COLLECTION_NAME,
@@ -3011,6 +3073,7 @@ def main():
     _assert_start_bridge_initializes_blank_file()
     _assert_blank_import_initializes_template()
     _assert_figma_textures_persist_beside_saved_blend()
+    _assert_generated_screen_visibility()
     _assert_restore_operator_lifecycle_and_ui()
 
     fixture_path = Path(os.environ["SCREEN_SYNC_BLEND_FIXTURE"])

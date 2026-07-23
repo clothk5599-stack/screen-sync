@@ -419,6 +419,8 @@ def _create_screen(
             image,
             ownership_id,
         )
+        generated_object.hide_viewport = False
+        generated_object.hide_render = False
         _activate(generated_object)
         return generated_object
     except Exception:
@@ -474,6 +476,8 @@ def _update_screen(
             image,
             ownership_id,
         )
+        screen.hide_viewport = False
+        screen.hide_render = False
         _activate(screen)
     except Exception:
         screen.name = previous_object_name
@@ -593,6 +597,15 @@ def _activate(screen) -> None:
     bpy.ops.object.select_all(action="DESELECT")
     screen.select_set(True)
     bpy.context.view_layer.objects.active = screen
+
+
+def make_generated_screen_visible(screen, scene) -> None:
+    screen.hide_viewport = False
+    screen.hide_render = False
+    for view_layer in scene.view_layers:
+        if screen.name in view_layer.objects:
+            screen.hide_set(False, view_layer=view_layer)
+    _activate(screen)
 
 
 def _remove_object(screen) -> None:
