@@ -2761,6 +2761,155 @@ def _assert_device_parameter_round_trip(screen):
             bpy.data.curves.remove(curve_data)
 
 
+class _UnreadableParameterSocket:
+    @property
+    def value(self):
+        raise RuntimeError("controlled parameter read failure")
+
+
+class _UnwritableParameterSocket:
+    @property
+    def value(self):
+        return None
+
+    @value.setter
+    def value(self, _value):
+        raise RuntimeError("controlled parameter write failure")
+
+
+def _parameter_test_screen(socket_overrides=None, missing_socket=None):
+    socket_ids = (
+        "Socket_2",
+        "Socket_3",
+        "Socket_17",
+        "Socket_18",
+        "Socket_4",
+        "Socket_5",
+        "Socket_9",
+        "Socket_6",
+        "Socket_7",
+        "Socket_8",
+        "Socket_19",
+        "Socket_26",
+        "Socket_24",
+        "Socket_28",
+    )
+    sockets = {
+        socket_id: SimpleNamespace(value=None)
+        for socket_id in socket_ids
+        if socket_id != missing_socket
+    }
+    sockets.update(socket_overrides or {})
+    modifier = SimpleNamespace(
+        properties=SimpleNamespace(inputs=SimpleNamespace(**sockets))
+    )
+    return SimpleNamespace(modifiers={"ScreenCreation": modifier})
+
+
+def _assert_friendly_parameter_error(
+    action,
+    error_type,
+    friendly_name,
+    socket_id,
+    cause_type,
+):
+    try:
+        action()
+    except error_type as error:
+        if friendly_name not in str(error):
+            raise AssertionError(
+                f"Parameter error omitted {friendly_name!r}: {error!r}"
+            ) from error
+        if socket_id in str(error):
+            raise AssertionError(
+                f"Parameter error exposed raw socket id {socket_id!r}: {error!r}"
+            ) from error
+        if not isinstance(error.__cause__, cause_type):
+            raise AssertionError(
+                f"Parameter error did not wrap {cause_type.__name__}"
+            ) from error
+    except Exception as error:
+        raise AssertionError(
+            f"Parameter error escaped as {type(error).__name__}"
+        ) from error
+    else:
+        raise AssertionError(
+            f"Expected parameter error for {friendly_name!r}"
+        )
+
+
+def _assert_device_parameter_socket_errors_are_friendly():
+    from figma_screen_sync.device_parameters import (
+        DeviceParameters,
+        apply_device_parameters,
+        read_device_parameters,
+    )
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    socket_fields = (
+        ("Socket_2", "Width"),
+        ("Socket_3", "Height"),
+        ("Socket_17", "Body Enabled"),
+        ("Socket_18", "Screen Bevel Enabled"),
+        ("Socket_4", "Screen Bevel"),
+        ("Socket_5", "Device Thickness"),
+        ("Socket_9", "Thickness Scale"),
+        ("Socket_6", "Bevel Amount"),
+        ("Socket_7", "Bevel Segments"),
+        ("Socket_8", "Bevel Shape"),
+        ("Socket_19", "Curve Vertices"),
+        ("Socket_26", "Curve Enabled"),
+        ("Socket_24", "Curve Object"),
+        ("Socket_28", "Curve Axis"),
+    )
+    for socket_id, friendly_name in socket_fields:
+        _assert_friendly_parameter_error(
+            lambda socket_id=socket_id: read_device_parameters(
+                _parameter_test_screen(missing_socket=socket_id)
+            ),
+            ScreenSyncError,
+            friendly_name,
+            socket_id,
+            AttributeError,
+        )
+        _assert_friendly_parameter_error(
+            lambda socket_id=socket_id: read_device_parameters(
+                _parameter_test_screen(
+                    {socket_id: _UnreadableParameterSocket()}
+                )
+            ),
+            ScreenSyncError,
+            friendly_name,
+            socket_id,
+            RuntimeError,
+        )
+        _assert_friendly_parameter_error(
+            lambda socket_id=socket_id: apply_device_parameters(
+                _parameter_test_screen(
+                    {socket_id: _UnwritableParameterSocket()}
+                ),
+                DeviceParameters(),
+            ),
+            ScreenSyncError,
+            friendly_name,
+            socket_id,
+            RuntimeError,
+        )
+
+
+def _assert_screen_service_runtime_annotations(screen_service):
+    from typing import get_type_hints
+
+    from figma_screen_sync.device_parameters import DeviceParameters
+
+    create_hints = get_type_hints(screen_service.create_device)
+    spawn_hints = get_type_hints(screen_service.spawn_device)
+    if create_hints.get("parameters") is not DeviceParameters:
+        raise AssertionError("create_device parameters annotation is unresolved")
+    if spawn_hints.get("parameters") is not DeviceParameters:
+        raise AssertionError("spawn_device parameters annotation is unresolved")
+
+
 def _remove_generated_device(screen):
     mesh = screen.data
     material = _material(screen)
@@ -2894,6 +3043,96 @@ def _assert_direct_device_creation(screen_service, source):
     )
     if _inventory() != inventory_before_invalid_image:
         raise AssertionError("Invalid image metadata left an orphan image")
+
+
+def _assert_manual_device_rejects_cross_owned_image(screen_service):
+    from figma_screen_sync.device_parameters import DeviceParameters
+    from figma_screen_sync.models import ScreenSource
+    from figma_screen_sync.screen_service import (
+        ScreenSyncError,
+        create_device,
+        spawn_device,
+    )
+
+    parameters = DeviceParameters(width_mm=120.0, height_mm=80.0)
+    manual_device = None
+    image_owner = None
+    owned_image = None
+    original_manual_image = None
+    try:
+        manual_device = spawn_device(parameters)
+        owned_image = bpy.data.images.new("Screen Sync Cross-Owned Image", 16, 16)
+        image_owner = create_device(
+            parameters,
+            source=ScreenSource(kind="local", frame_name="Cross-Owned Image Owner"),
+            image=owned_image,
+            pixel_size=(16, 16),
+        )
+        manual_material = _material(manual_device)
+        manual_image_node = manual_material.node_tree.nodes["Image Texture"]
+        original_manual_image = manual_image_node.image
+        manual_image_node.image = owned_image
+        owner_material = _material(image_owner)
+        state_before_rejection = {
+            "inventory": _inventory(),
+            "manual_name": manual_device.name,
+            "manual_metadata": _test_id_metadata(manual_device),
+            "manual_material_name": manual_material.name,
+            "manual_material_metadata": _test_id_metadata(manual_material),
+            "manual_image": manual_image_node.image,
+            "owner_name": image_owner.name,
+            "owner_metadata": _test_id_metadata(image_owner),
+            "owner_material_name": owner_material.name,
+            "owner_material_metadata": _test_id_metadata(owner_material),
+            "owner_image": _image(image_owner),
+            "image_name": owned_image.name,
+            "image_metadata": _test_id_metadata(owned_image),
+        }
+
+        _assert_raises(
+            lambda: screen_service._resolve_owned_datablocks(manual_device),
+            ScreenSyncError,
+            "generated image ownership",
+        )
+
+        state_after_rejection = {
+            "inventory": _inventory(),
+            "manual_name": manual_device.name,
+            "manual_metadata": _test_id_metadata(manual_device),
+            "manual_material_name": manual_material.name,
+            "manual_material_metadata": _test_id_metadata(manual_material),
+            "manual_image": manual_image_node.image,
+            "owner_name": image_owner.name,
+            "owner_metadata": _test_id_metadata(image_owner),
+            "owner_material_name": owner_material.name,
+            "owner_material_metadata": _test_id_metadata(owner_material),
+            "owner_image": _image(image_owner),
+            "image_name": owned_image.name,
+            "image_metadata": _test_id_metadata(owned_image),
+        }
+        if state_after_rejection != state_before_rejection:
+            differences = {
+                key: (
+                    state_before_rejection[key],
+                    state_after_rejection[key],
+                )
+                for key in state_before_rejection
+                if state_before_rejection[key] != state_after_rejection[key]
+            }
+            raise AssertionError(
+                "Cross-owned image rejection mutated data or leaked datablocks: "
+                f"{differences}"
+            )
+    finally:
+        if manual_device is not None:
+            _material(manual_device).node_tree.nodes[
+                "Image Texture"
+            ].image = original_manual_image
+            _remove_generated_device(manual_device)
+        if image_owner is not None:
+            _remove_generated_device(image_owner)
+        if owned_image is not None and owned_image.users == 0:
+            bpy.data.images.remove(owned_image)
 
 
 class _PanelLayout:
@@ -3591,8 +3830,11 @@ def main():
         raise AssertionError("Source fixture material must use nodes")
     _assert_v01d_source_contract(contract)
     _assert_validation_requires_use_nodes(screen_service, ScreenSyncError)
+    _assert_device_parameter_socket_errors_are_friendly()
+    _assert_screen_service_runtime_annotations(screen_service)
     _assert_device_parameter_round_trip(source)
     _assert_direct_device_creation(screen_service, source)
+    _assert_manual_device_rejects_cross_owned_image(screen_service)
 
     payload_a = _payload("1:2", "Primary Screen")
     payload_b = _payload("1:3", "Secondary Screen")

@@ -34,6 +34,9 @@ class ScreenSyncError(RuntimeError):
     pass
 
 
+from .device_parameters import DeviceParameters
+
+
 @dataclass(frozen=True)
 class SourceContract:
     source_object: bpy.types.Object
@@ -370,13 +373,19 @@ def _resolve_owned_datablocks(screen) -> OwnedDatablocks:
     image_name = screen.get(_GENERATED_IMAGE_KEY)
     if not isinstance(image_name, str) or not image_name:
         assigned_image = _image_node(material).image
-        if (
-            screen.get("screen_sync_source_kind") != "manual"
-            or (
-                assigned_image is not None
-                and assigned_image.get(_OWNERSHIP_KEY) == ownership_id
-            )
+        if screen.get("screen_sync_source_kind") != "manual":
+            raise ScreenSyncError("generated image metadata")
+        if assigned_image is not None and (
+            assigned_image.get(_GENERATED_BY_KEY) is not None
+            or assigned_image.get(_OWNERSHIP_KEY) is not None
         ):
+            if (
+                assigned_image.get(_GENERATED_BY_KEY) != _GENERATED_BY_VALUE
+                or assigned_image.get(_OWNERSHIP_KEY) != ownership_id
+            ):
+                raise ScreenSyncError("generated image ownership")
+            if _image_is_shared_with_another_material(material, assigned_image):
+                raise ScreenSyncError("shared generated image")
             raise ScreenSyncError("generated image metadata")
         return OwnedDatablocks(
             ownership_id=ownership_id,
