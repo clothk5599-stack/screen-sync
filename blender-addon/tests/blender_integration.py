@@ -3669,26 +3669,274 @@ def _assert_manual_device_rejects_cross_owned_image(screen_service):
 class _PanelLayout:
     def __init__(self):
         self.operations = []
+        self.boxes = []
+        self.rows = []
+        self.labels = []
+        self.properties = []
+        self.operators = []
 
     def row(self):
         self.operations.append("row")
+        self.rows.append(len(self.operations) - 1)
         return self
 
     def label(self, **kwargs):
-        self.operations.append(("label", kwargs.get("text")))
+        text = kwargs.get("text")
+        self.operations.append(("label", text))
+        self.labels.append(text)
 
     def operator(self, operator_id, **_kwargs):
         self.operations.append(("operator", operator_id))
+        self.operators.append(operator_id)
 
     def separator(self):
         self.operations.append("separator")
 
     def box(self):
         self.operations.append("box")
+        self.boxes.append(len(self.operations) - 1)
         return self
 
-    def prop(self, _owner, property_name, **_kwargs):
+    def prop(self, owner, property_name, **kwargs):
         self.operations.append(("prop", property_name))
+        self.properties.append((owner, property_name, kwargs.get("text")))
+
+
+def _assert_spawn_operator_and_curated_panel():
+    import figma_screen_sync as addon
+    import figma_screen_sync.operators as operators
+    from figma_screen_sync.device_parameters import (
+        DeviceParameters,
+        read_device_parameters,
+    )
+    from figma_screen_sync.device_properties import active_generated_device
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    addon.unregister()
+    addon.register()
+    spawned_device = None
+    try:
+        scene = bpy.context.scene
+        scene.screen_sync_connection_status = "Disconnected"
+        scene.screen_sync_last_message = ""
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = None
+
+        scene.screen_sync_device_curve_enabled = True
+        scene.screen_sync_device_curve_object = None
+        next_device_layout = _PanelLayout()
+        addon.SCREEN_SYNC_PT_main.draw(
+            SimpleNamespace(layout=next_device_layout),
+            bpy.context,
+        )
+        expected_sections = (
+            "Device",
+            "Device Dimensions (mm)",
+            "Edge Bevel",
+            "Curve Deform",
+        )
+        section_positions = [
+            next_device_layout.operations.index(("label", section))
+            for section in expected_sections
+        ]
+        if section_positions != sorted(section_positions):
+            raise AssertionError("Panel sections are not in the approved order")
+        ordered_controls = (
+            "screen_sync.start_bridge",
+            "screen_sync.import_image",
+            "screen_sync.spawn_device",
+        )
+        control_positions = [
+            next_device_layout.operations.index(("operator", operator_id))
+            for operator_id in ordered_controls
+        ]
+        if control_positions != sorted(control_positions):
+            raise AssertionError("Panel connection, import, and spawn order is incorrect")
+        expected_properties = (
+            "screen_sync_device_body_enabled",
+            "screen_sync_device_screen_bevel_enabled",
+            "screen_sync_device_width_mm",
+            "screen_sync_device_height_mm",
+            "screen_sync_device_screen_bevel_mm",
+            "screen_sync_device_device_thickness_mm",
+            "screen_sync_device_thickness_scale",
+            "screen_sync_device_bevel_amount_mm",
+            "screen_sync_device_bevel_segments",
+            "screen_sync_device_bevel_shape",
+            "screen_sync_device_curve_enabled",
+            "screen_sync_device_curve_vertices",
+            "screen_sync_device_curve_object",
+            "screen_sync_device_curve_axis",
+        )
+        actual_properties = tuple(
+            property_name
+            for _owner, property_name, _text in next_device_layout.properties
+        )
+        if actual_properties != expected_properties:
+            raise AssertionError(
+                "Panel property mapping is not the approved curated set: "
+                f"{actual_properties!r}"
+            )
+        physical_labels = {
+            text
+            for _owner, _property_name, text in next_device_layout.properties
+        }
+        for label in (
+            "Width (mm)",
+            "Height (mm)",
+            "Screen Bevel (mm)",
+            "Device Thickness (mm)",
+            "Bevel Amount (mm)",
+        ):
+            if label not in physical_labels:
+                raise AssertionError(f"Panel omitted physical label: {label}")
+        if any(
+            "material" in property_name.lower()
+            for property_name in actual_properties
+        ):
+            raise AssertionError("Panel exposed a managed material socket")
+        curve_object_rows = [
+            row
+            for row in next_device_layout.properties
+            if row[1] == "screen_sync_device_curve_object"
+        ]
+        if curve_object_rows != [
+            (scene, "screen_sync_device_curve_object", "Curve Object")
+        ]:
+            raise AssertionError("Curve Object is not rendered as a scene picker")
+        curve_property = bpy.types.Scene.bl_rna.properties[
+            "screen_sync_device_curve_object"
+        ]
+        if curve_property.fixed_type.identifier != "Object":
+            raise AssertionError("Curve Object is not an object picker")
+        if (
+            "Choose a Curve Object to see curve deformation"
+            not in next_device_layout.labels
+        ):
+            raise AssertionError("Panel omitted curve deformation guidance")
+
+        parameters = DeviceParameters(
+            width_mm=120.0,
+            height_mm=80.0,
+            body_enabled=False,
+            screen_bevel_enabled=True,
+            screen_bevel_mm=3.5,
+            device_thickness_mm=12.0,
+            thickness_scale=1.25,
+            bevel_amount_mm=0.75,
+            bevel_segments=6,
+            bevel_shape=0.35,
+            curve_vertices=12,
+            curve_enabled=True,
+            curve_object=None,
+            curve_axis=(0.0, 1.0, 0.0),
+        )
+        _set_scene_device_parameters(scene, parameters)
+        result = bpy.ops.screen_sync.spawn_device()
+        if result != {"FINISHED"}:
+            raise AssertionError(f"Spawn Device did not finish: {result}")
+        spawned_device = bpy.context.view_layer.objects.active
+        if spawned_device is None:
+            raise AssertionError("Spawn Device did not activate a generated device")
+        _assert_device_parameters_equal(
+            read_device_parameters(spawned_device),
+            parameters,
+            "Spawn Device did not apply every scene parameter",
+        )
+        if active_generated_device(bpy.context) is not spawned_device:
+            raise AssertionError("Spawn Device did not switch to selected-device mode")
+        expected_message = (
+            f"Spawned {spawned_device.name} (120 x 80 mm)"
+        )
+        if scene.screen_sync_last_message != expected_message:
+            raise AssertionError(
+                "Spawn result did not include explicit mm dimensions: "
+                f"{scene.screen_sync_last_message!r}"
+            )
+
+        selected_device_layout = _PanelLayout()
+        addon.SCREEN_SYNC_PT_main.draw(
+            SimpleNamespace(layout=selected_device_layout),
+            bpy.context,
+        )
+        if "screen_sync.spawn_device" in selected_device_layout.operators:
+            raise AssertionError("Selected-device mode still exposed Spawn Device")
+        if f"Selected Device: {spawned_device.name}" not in selected_device_layout.labels:
+            raise AssertionError("Selected-device mode omitted the device status")
+        if "Source: manual — Device" not in selected_device_layout.labels:
+            raise AssertionError("Selected-device mode omitted the source summary")
+
+        inventory_before_invalid_parameters = _inventory()
+        original_parameters_from_context = operators.parameters_from_context
+        operators.parameters_from_context = lambda _context: DeviceParameters(
+            width_mm=0.0,
+        )
+        invalid_message = "Device spawn failed: Width must be greater than zero"
+        try:
+            try:
+                invalid_result = bpy.ops.screen_sync.spawn_device()
+            except RuntimeError as error:
+                if invalid_message not in str(error):
+                    raise AssertionError(
+                        "Invalid Spawn Device parameters reported the wrong error"
+                    ) from error
+                invalid_result = {"CANCELLED"}
+        finally:
+            operators.parameters_from_context = original_parameters_from_context
+        if invalid_result != {"CANCELLED"}:
+            raise AssertionError(
+                f"Invalid Spawn Device parameters did not cancel: {invalid_result}"
+            )
+        if scene.screen_sync_last_message != invalid_message:
+            raise AssertionError(
+                "Invalid Spawn Device parameters did not report an actionable "
+                "sanitized error"
+            )
+        if _inventory() != inventory_before_invalid_parameters:
+            raise AssertionError("Invalid Spawn Device parameters left partial datablocks")
+
+        inventory_before_template_failure = _inventory()
+        original_ensure_template_resources = operators.ensure_template_resources
+
+        def fail_template_initialization():
+            raise RuntimeError(
+                "  Bundled template resource library is unavailable.\n"
+                "Reinstall Figma Screen Sync.  "
+            )
+
+        initialization_message = (
+            "Device spawn failed: Bundled template resource library is unavailable. "
+            "Reinstall Figma Screen Sync."
+        )
+        operators.ensure_template_resources = fail_template_initialization
+        try:
+            try:
+                initialization_result = bpy.ops.screen_sync.spawn_device()
+            except RuntimeError as error:
+                if initialization_message not in str(error):
+                    raise AssertionError(
+                        "Failed Spawn Device template initialization reported "
+                        "the wrong error"
+                    ) from error
+                initialization_result = {"CANCELLED"}
+        finally:
+            operators.ensure_template_resources = original_ensure_template_resources
+        if initialization_result != {"CANCELLED"}:
+            raise AssertionError(
+                "Failed Spawn Device template initialization did not cancel: "
+                f"{initialization_result}"
+            )
+        if scene.screen_sync_last_message != initialization_message:
+            raise AssertionError(
+                "Failed Spawn Device template initialization did not preserve "
+                "its actionable sanitized error"
+            )
+        if _inventory() != inventory_before_template_failure:
+            raise AssertionError(
+                "Failed Spawn Device template initialization left partial datablocks"
+            )
+    finally:
+        addon.unregister()
 
 
 def _assert_unregistered_addon_state(
@@ -3724,6 +3972,8 @@ def _assert_unregistered_addon_state(
         raise AssertionError("Add-on cleanup left the panel registered")
     if getattr(bpy.types, "SCREEN_SYNC_OT_restore_template", None) is not None:
         raise AssertionError("Add-on cleanup left the restore operator registered")
+    if getattr(bpy.types, "SCREEN_SYNC_OT_spawn_device", None) is not None:
+        raise AssertionError("Add-on cleanup left the Spawn Device operator registered")
     for property_name in SCENE_PROPERTY_NAMES:
         if hasattr(bpy.types.Scene, property_name):
             raise AssertionError(f"Add-on cleanup left scene property: {property_name}")
@@ -4046,12 +4296,15 @@ def _assert_addon_registration_and_lifecycle():
             "screen_sync.stop_bridge",
             "screen_sync.import_image",
             "screen_sync.restore_template",
+            "screen_sync.spawn_device",
         ):
             category, name = operator_id.split(".", maxsplit=1)
             if not hasattr(getattr(bpy.ops, category), name):
                 raise AssertionError(f"Missing registered operator: {operator_id}")
         if getattr(bpy.types, "SCREEN_SYNC_OT_restore_template", None) is None:
             raise AssertionError("Missing registered restore operator class")
+        if getattr(bpy.types, "SCREEN_SYNC_OT_spawn_device", None) is None:
+            raise AssertionError("Missing registered Spawn Device operator class")
         if getattr(bpy.types, "SCREEN_SYNC_PT_main", None) is None:
             raise AssertionError("Missing registered Screen Sync panel")
         if not bpy.app.timers.is_registered(addon._main_thread_timer):
@@ -4090,6 +4343,7 @@ def _assert_addon_registration_and_lifecycle():
             addon.SCREEN_SYNC_OT_start_bridge,
             addon.SCREEN_SYNC_OT_stop_bridge,
             addon.SCREEN_SYNC_OT_import_image,
+            addon.SCREEN_SYNC_OT_spawn_device,
         ):
             if not operator_class.poll(bpy.context) or operator_class.poll(None):
                 raise AssertionError(f"Invalid poll guard: {operator_class.bl_idname}")
@@ -4354,6 +4608,11 @@ def main():
         print("SCREEN_SYNC_TASK_3_FOCUSED_PASS")
         return
 
+    if os.environ.get("SCREEN_SYNC_TASK_4_ONLY") == "1":
+        _assert_spawn_operator_and_curated_panel()
+        print("SCREEN_SYNC_TASK_4_FOCUSED_PASS")
+        return
+
     _assert_blank_start_initializes_template()
     _assert_template_resource_blank_initialization()
     _assert_template_resource_ensure_edge_cases()
@@ -4372,6 +4631,7 @@ def main():
     _assert_generated_screen_visibility()
     _assert_restore_operator_lifecycle_and_ui()
     _assert_device_property_bridge()
+    _assert_spawn_operator_and_curated_panel()
 
     fixture_path = Path(os.environ["SCREEN_SYNC_BLEND_FIXTURE"])
     fixture_mtime_ns = fixture_path.stat().st_mtime_ns

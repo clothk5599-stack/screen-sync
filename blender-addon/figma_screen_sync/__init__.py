@@ -228,6 +228,7 @@ if bpy is not None:
     from .operators import (
         SCREEN_SYNC_OT_import_image,
         SCREEN_SYNC_OT_restore_template,
+        SCREEN_SYNC_OT_spawn_device,
         SCREEN_SYNC_OT_start_bridge,
         SCREEN_SYNC_OT_stop_bridge,
     )
@@ -238,6 +239,7 @@ if bpy is not None:
         SCREEN_SYNC_OT_stop_bridge,
         SCREEN_SYNC_OT_restore_template,
         SCREEN_SYNC_OT_import_image,
+        SCREEN_SYNC_OT_spawn_device,
         SCREEN_SYNC_PT_main,
     )
 else:

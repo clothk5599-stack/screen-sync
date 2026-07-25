@@ -20,10 +20,12 @@ from .constants import (
     SOURCE_OBJECT_NAME,
     WIDTH_SOCKET_ID,
 )
+from .device_properties import parameters_from_context
 from .screen_service import (
     ScreenSyncError,
     import_local_image,
     make_generated_screen_visible,
+    spawn_device,
     validate_source_contract,
 )
 from .template_resources import ensure_template_resources, restore_bundled_template
@@ -143,6 +145,36 @@ class SCREEN_SYNC_OT_restore_template(bpy.types.Operator):
         message = (
             f"Restored bundled template {result.template_version}; "
             f"preserved backup {result.backup_object_name}"
+        )
+        context.scene.screen_sync_last_message = message
+        self.report({"INFO"}, message)
+        return {"FINISHED"}
+
+
+class SCREEN_SYNC_OT_spawn_device(bpy.types.Operator):
+    bl_idname = "screen_sync.spawn_device"
+    bl_label = "Spawn Device"
+
+    @classmethod
+    def poll(cls, context):
+        return context is not None and getattr(context, "scene", None) is not None
+
+    def execute(self, context):
+        try:
+            ensure_template_resources()
+            parameters = parameters_from_context(context)
+            screen = spawn_device(parameters)
+            place_generated_screen_in_active_scene(screen, context.scene)
+        except Exception as error:
+            message = f"Device spawn failed: {_sanitize_error(error)}"
+            context.scene.screen_sync_last_message = message
+            self.report({"ERROR"}, message)
+            return {"CANCELLED"}
+
+        message = (
+            f"Spawned {screen.name} "
+            f"({_millimeters(parameters.width_mm)} x "
+            f"{_millimeters(parameters.height_mm)} mm)"
         )
         context.scene.screen_sync_last_message = message
         self.report({"INFO"}, message)
