@@ -1,4 +1,6 @@
-from dataclasses import dataclass
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
 from pathlib import Path
 import uuid
 
@@ -10,6 +12,7 @@ from .constants import (
     HEIGHT_SOCKET_ID,
     IMAGE_NODE_NAME,
     MATERIAL_SOCKET_ID,
+    RESOURCE_COLLECTION_NAME,
     SOURCE_MATERIAL_NAME,
     SOURCE_OBJECT_NAME,
     WIDTH_SOCKET_ID,
@@ -43,7 +46,7 @@ class SourceContract:
 class OwnedDatablocks:
     ownership_id: str
     material: bpy.types.Material
-    image: bpy.types.Image
+    image: bpy.types.Image | None
 
 
 def validate_source_contract() -> SourceContract:
@@ -123,7 +126,10 @@ def create_or_update_screen(
     payload: ScreenPayload,
     lock_physical_size: bool = False,
 ) -> bpy.types.Object:
-    contract = validate_source_contract()
+    from .device_parameters import read_device_parameters
+    from .template_resources import ensure_template_resources
+
+    contract = ensure_template_resources()
     _validate_figma_identity(payload.source)
     width_mm, height_mm = physical_size_mm(payload.width_px, payload.height_px)
     existing_screen = _find_figma_screen(payload.source)
@@ -149,17 +155,18 @@ def create_or_update_screen(
     image = _persist_payload_image(payload, names.image_name)
     try:
         if existing_screen is None:
-            return _create_screen(
-                contract,
-                payload.source,
-                payload.width_px,
-                payload.height_px,
-                payload.export_scale,
-                width_mm,
-                height_mm,
-                names,
-                image,
-                lock_physical_size,
+            parameters = replace(
+                read_device_parameters(contract.source_object),
+                width_mm=width_mm,
+                height_mm=height_mm,
+            )
+            return create_device(
+                parameters,
+                source=payload.source,
+                image=image,
+                pixel_size=(payload.width_px, payload.height_px),
+                export_scale=payload.export_scale,
+                lock_physical_size=lock_physical_size,
             )
         return _update_screen(
             existing_screen,
@@ -180,29 +187,118 @@ def create_or_update_screen(
 
 
 def import_local_image(filepath: str) -> bpy.types.Object:
-    contract = validate_source_contract()
+    from .device_parameters import read_device_parameters
+    from .template_resources import ensure_template_resources
+
+    contract = ensure_template_resources()
     image, width_px, height_px = _load_local_image(filepath)
     width_mm, height_mm = physical_size_mm(width_px, height_px)
     source = ScreenSource(kind="local", frame_name=Path(filepath).stem)
-    names = build_names(source.frame_name, width_px, height_px, width_mm, height_mm)
-    image.name = names.image_name
+    parameters = replace(
+        read_device_parameters(contract.source_object),
+        width_mm=width_mm,
+        height_mm=height_mm,
+    )
     try:
         image.pack()
-        return _create_screen(
-            contract,
-            source,
-            width_px,
-            height_px,
-            1.0,
-            width_mm,
-            height_mm,
-            names,
-            image,
-            False,
+        return create_device(
+            parameters,
+            source=source,
+            image=image,
+            pixel_size=(width_px, height_px),
         )
     except Exception:
         _remove_image(image)
         raise
+
+
+def create_device(
+    parameters: DeviceParameters,
+    *,
+    source: ScreenSource,
+    image=None,
+    pixel_size: tuple[int, int] | None = None,
+    export_scale: float = 1.0,
+    lock_physical_size: bool = False,
+) -> bpy.types.Object:
+    from .device_parameters import apply_device_parameters
+    from .template_resources import ensure_template_resources
+
+    generated_object = None
+    generated_mesh = None
+    generated_material = None
+    try:
+        if image is not None and pixel_size is None:
+            raise ScreenSyncError("Pixel Size")
+        if pixel_size is not None and (
+            len(pixel_size) != 2
+            or pixel_size[0] <= 0
+            or pixel_size[1] <= 0
+        ):
+            raise ScreenSyncError("Pixel Size")
+
+        contract = ensure_template_resources()
+        width_px, height_px = pixel_size or (0, 0)
+        names = build_names(
+            source.frame_name,
+            width_px,
+            height_px,
+            parameters.width_mm,
+            parameters.height_mm,
+        )
+
+        generated_object = contract.source_object.copy()
+        generated_mesh = _copy_device_mesh(contract.source_object)
+        generated_object.data = generated_mesh
+        _link_device_to_active_scene(generated_object)
+
+        generated_material = contract.source_material.copy()
+        ownership_id = uuid.uuid4().hex
+        generated_object.name = names.object_name
+        generated_material.name = names.material_name
+        generated_image_node = _image_node(generated_material)
+        if image is not None:
+            image.name = names.image_name
+            generated_image_node.image = image
+        _mark_owned_datablock(generated_material, ownership_id)
+        if image is not None:
+            _mark_owned_datablock(image, ownership_id)
+
+        generated_modifier = generated_object.modifiers.get(GEOMETRY_MODIFIER_NAME)
+        if generated_modifier is None:
+            raise ScreenSyncError(GEOMETRY_MODIFIER_NAME)
+        apply_device_parameters(generated_object, parameters)
+        _modifier_input(generated_modifier, MATERIAL_SOCKET_ID).value = generated_material
+        _replace_source_material_slots(
+            generated_object,
+            contract.source_material,
+            generated_material,
+        )
+        _set_metadata(
+            generated_object,
+            source,
+            pixel_size,
+            export_scale,
+            lock_physical_size,
+            generated_material,
+            image,
+            ownership_id,
+        )
+        make_generated_screen_visible(generated_object, bpy.context.scene)
+        return generated_object
+    except Exception:
+        _remove_object(generated_object)
+        _remove_mesh(generated_mesh)
+        _remove_material(generated_material)
+        _remove_image(image)
+        raise
+
+
+def spawn_device(parameters: DeviceParameters) -> bpy.types.Object:
+    return create_device(
+        parameters,
+        source=ScreenSource(kind="manual", frame_name="Device"),
+    )
 
 
 def _modifier_input(modifier, socket_id):
@@ -273,7 +369,20 @@ def _resolve_owned_datablocks(screen) -> OwnedDatablocks:
 
     image_name = screen.get(_GENERATED_IMAGE_KEY)
     if not isinstance(image_name, str) or not image_name:
-        raise ScreenSyncError("generated image metadata")
+        assigned_image = _image_node(material).image
+        if (
+            screen.get("screen_sync_source_kind") != "manual"
+            or (
+                assigned_image is not None
+                and assigned_image.get(_OWNERSHIP_KEY) == ownership_id
+            )
+        ):
+            raise ScreenSyncError("generated image metadata")
+        return OwnedDatablocks(
+            ownership_id=ownership_id,
+            material=material,
+            image=None,
+        )
     image = bpy.data.images.get(image_name)
     if image is None:
         raise ScreenSyncError("generated image metadata")
@@ -364,72 +473,6 @@ def _load_local_image(filepath: str):
         raise
 
 
-def _create_screen(
-    contract: SourceContract,
-    source: ScreenSource,
-    width_px: int,
-    height_px: int,
-    export_scale: float,
-    width_mm: float,
-    height_mm: float,
-    names: GeneratedNames,
-    image,
-    lock_physical_size: bool,
-) -> bpy.types.Object:
-    generated_object = None
-    generated_mesh = None
-    generated_material = None
-    try:
-        collections = contract.source_object.users_collection
-        if not collections:
-            raise ScreenSyncError(f"{SOURCE_OBJECT_NAME} first collection")
-
-        generated_object = contract.source_object.copy()
-        generated_mesh = contract.source_object.data.copy()
-        generated_object.data = generated_mesh
-        collections[0].objects.link(generated_object)
-
-        generated_material = contract.source_material.copy()
-        ownership_id = uuid.uuid4().hex
-        generated_object.name = names.object_name
-        generated_material.name = names.material_name
-        generated_image_node = _image_node(generated_material)
-        generated_image_node.image = image
-        _mark_owned_datablock(generated_material, ownership_id)
-        _mark_owned_datablock(image, ownership_id)
-
-        generated_modifier = generated_object.modifiers.get(GEOMETRY_MODIFIER_NAME)
-        if generated_modifier is None:
-            raise ScreenSyncError(GEOMETRY_MODIFIER_NAME)
-        _set_dimensions(generated_modifier, width_mm, height_mm)
-        _modifier_input(generated_modifier, MATERIAL_SOCKET_ID).value = generated_material
-        _replace_source_material_slots(
-            generated_object,
-            contract.source_material,
-            generated_material,
-        )
-        _set_metadata(
-            generated_object,
-            source,
-            width_px,
-            height_px,
-            export_scale,
-            lock_physical_size,
-            generated_material,
-            image,
-            ownership_id,
-        )
-        generated_object.hide_viewport = False
-        generated_object.hide_render = False
-        _activate(generated_object)
-        return generated_object
-    except Exception:
-        _remove_object(generated_object)
-        _remove_mesh(generated_mesh)
-        _remove_material(generated_material)
-        raise
-
-
 def _update_screen(
     screen,
     source: ScreenSource,
@@ -443,13 +486,15 @@ def _update_screen(
     lock_physical_size: bool,
     owned_datablocks: OwnedDatablocks,
 ) -> bpy.types.Object:
+    from .device_parameters import apply_device_parameters, read_device_parameters
+
     material = owned_datablocks.material
     image_node = _image_node(material)
     old_image = owned_datablocks.image
     previous_object_name = screen.name
     previous_material_name = material.name
     previous_image_name = old_image.name if old_image is not None else None
-    previous_width_mm, previous_height_mm = _dimensions(screen)
+    previous_parameters = read_device_parameters(screen)
     previous_metadata = _metadata(screen)
     previous_hide_viewport = screen.hide_viewport
     previous_hide_render = screen.hide_render
@@ -462,16 +507,18 @@ def _update_screen(
         _mark_owned_datablock(image, ownership_id)
         image_node.image = image
         if not _physical_size_is_locked(screen, lock_physical_size):
-            _set_dimensions(
-                screen.modifiers[GEOMETRY_MODIFIER_NAME],
-                width_mm,
-                height_mm,
+            apply_device_parameters(
+                screen,
+                replace(
+                    previous_parameters,
+                    width_mm=width_mm,
+                    height_mm=height_mm,
+                ),
             )
         _set_metadata(
             screen,
             source,
-            width_px,
-            height_px,
+            (width_px, height_px),
             export_scale,
             lock_physical_size or bool(screen.get("screen_sync_lock_physical_size")),
             material,
@@ -487,11 +534,7 @@ def _update_screen(
         image_node.image = old_image
         if old_image is not None and previous_image_name is not None:
             old_image.name = previous_image_name
-        _set_dimensions(
-            screen.modifiers[GEOMETRY_MODIFIER_NAME],
-            previous_width_mm,
-            previous_height_mm,
-        )
+        apply_device_parameters(screen, previous_parameters)
         _restore_metadata(screen, previous_metadata)
         screen.hide_viewport = previous_hide_viewport
         screen.hide_render = previous_hide_render
@@ -507,6 +550,18 @@ def _update_screen(
     return screen
 
 
+def _copy_device_mesh(source_object):
+    return source_object.data.copy()
+
+
+def _link_device_to_active_scene(screen) -> None:
+    active_collection = bpy.context.collection
+    resource_collection = bpy.data.collections.get(RESOURCE_COLLECTION_NAME)
+    if active_collection is None or active_collection is resource_collection:
+        active_collection = bpy.context.scene.collection
+    active_collection.objects.link(screen)
+
+
 def _image_node(material):
     if material is None or material.node_tree is None:
         raise ScreenSyncError(SOURCE_MATERIAL_NAME)
@@ -516,17 +571,11 @@ def _image_node(material):
     return image_node
 
 
-def _set_dimensions(modifier, width_mm: float, height_mm: float) -> None:
-    _modifier_input(modifier, WIDTH_SOCKET_ID).value = width_mm
-    _modifier_input(modifier, HEIGHT_SOCKET_ID).value = height_mm
-
-
 def _dimensions(screen) -> tuple[float, float]:
-    modifier = screen.modifiers.get(GEOMETRY_MODIFIER_NAME)
-    return (
-        _modifier_input(modifier, WIDTH_SOCKET_ID).value,
-        _modifier_input(modifier, HEIGHT_SOCKET_ID).value,
-    )
+    from .device_parameters import read_device_parameters
+
+    parameters = read_device_parameters(screen)
+    return parameters.width_mm, parameters.height_mm
 
 
 def _physical_size_is_locked(screen, requested_lock: bool) -> bool:
@@ -547,8 +596,7 @@ def _mark_owned_datablock(datablock, ownership_id: str) -> None:
 def _set_metadata(
     screen,
     source: ScreenSource,
-    width_px: int,
-    height_px: int,
+    pixel_size: tuple[int, int] | None,
     export_scale: float,
     lock_physical_size: bool,
     material,
@@ -558,17 +606,28 @@ def _set_metadata(
     screen[_GENERATED_BY_KEY] = _GENERATED_BY_VALUE
     screen[_OWNERSHIP_KEY] = ownership_id
     screen[_GENERATED_MATERIAL_KEY] = material.name
-    screen[_GENERATED_IMAGE_KEY] = image.name
     screen["screen_sync_source_kind"] = source.kind
     screen["screen_sync_frame_name"] = source.frame_name
-    screen["screen_sync_width_px"] = width_px
-    screen["screen_sync_height_px"] = height_px
     screen["screen_sync_export_scale"] = export_scale
     screen["screen_sync_lock_physical_size"] = lock_physical_size
+    if image is None:
+        screen.pop(_GENERATED_IMAGE_KEY, None)
+    else:
+        screen[_GENERATED_IMAGE_KEY] = image.name
+    if pixel_size is None:
+        screen.pop("screen_sync_width_px", None)
+        screen.pop("screen_sync_height_px", None)
+    else:
+        screen["screen_sync_width_px"] = pixel_size[0]
+        screen["screen_sync_height_px"] = pixel_size[1]
     if source.file_key is not None:
         screen["screen_sync_file_key"] = source.file_key
+    else:
+        screen.pop("screen_sync_file_key", None)
     if source.node_id is not None:
         screen["screen_sync_node_id"] = source.node_id
+    else:
+        screen.pop("screen_sync_node_id", None)
 
 
 def _metadata(screen) -> dict[str, object]:

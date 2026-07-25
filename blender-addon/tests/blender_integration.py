@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import warnings
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,6 +58,17 @@ def _material(screen):
 
 def _image(screen):
     return _material(screen).node_tree.nodes["Image Texture"].image
+
+
+def _image_node_state(material):
+    image_node = material.node_tree.nodes["Image Texture"]
+    return (
+        image_node.image,
+        image_node.interpolation,
+        image_node.projection,
+        image_node.projection_blend,
+        image_node.extension,
+    )
 
 
 def _screen_for_node(node_id):
@@ -2630,6 +2642,260 @@ def _assert_v01d_source_contract(contract, scene=None):
             raise AssertionError(f"Explicit UI label: {socket_id}")
 
 
+def _assert_device_parameter_round_trip(screen):
+    from figma_screen_sync.device_parameters import (
+        DeviceParameters,
+        apply_device_parameters,
+        read_device_parameters,
+    )
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    original_parameters = read_device_parameters(screen)
+    curve_data = bpy.data.curves.new("Screen Sync Parameter Curve", type="CURVE")
+    curve = bpy.data.objects.new("Screen Sync Parameter Curve", curve_data)
+    bpy.context.scene.collection.objects.link(curve)
+    parameters = DeviceParameters(
+        width_mm=120.0,
+        height_mm=80.0,
+        body_enabled=False,
+        screen_bevel_enabled=True,
+        screen_bevel_mm=3.5,
+        device_thickness_mm=12.0,
+        thickness_scale=1.25,
+        bevel_amount_mm=0.75,
+        bevel_segments=6,
+        bevel_shape=0.35,
+        curve_vertices=12,
+        curve_enabled=True,
+        curve_object=curve,
+        curve_axis=(0.0, 1.0, 0.0),
+    )
+    expected_socket_values = {
+        "Socket_2": 120.0,
+        "Socket_3": 80.0,
+        "Socket_17": False,
+        "Socket_18": True,
+        "Socket_4": 3.5,
+        "Socket_5": 12.0,
+        "Socket_9": 1.25,
+        "Socket_6": 0.75,
+        "Socket_7": 6,
+        "Socket_8": 0.35,
+        "Socket_19": 12,
+        "Socket_26": True,
+        "Socket_24": curve,
+        "Socket_28": (0.0, 1.0, 0.0),
+    }
+
+    try:
+        apply_device_parameters(screen, parameters)
+        inputs = screen.modifiers["ScreenCreation"].properties.inputs
+        for socket_id, expected_value in expected_socket_values.items():
+            actual_value = getattr(inputs, socket_id).value
+            if socket_id == "Socket_24":
+                if actual_value is not expected_value:
+                    raise AssertionError(f"Parameter socket mismatch: {socket_id}")
+            elif socket_id == "Socket_28":
+                for actual_component, expected_component in zip(
+                    actual_value,
+                    expected_value,
+                ):
+                    _assert_close(actual_component, expected_component)
+            elif isinstance(expected_value, float):
+                _assert_close(actual_value, expected_value)
+            elif actual_value != expected_value:
+                raise AssertionError(
+                    f"Parameter socket mismatch: {socket_id} "
+                    f"expected {expected_value!r}, received {actual_value!r}"
+                )
+
+        round_tripped = read_device_parameters(screen)
+        for field_name in (
+            "width_mm",
+            "height_mm",
+            "screen_bevel_mm",
+            "device_thickness_mm",
+            "thickness_scale",
+            "bevel_amount_mm",
+            "bevel_shape",
+        ):
+            _assert_close(
+                getattr(round_tripped, field_name),
+                getattr(parameters, field_name),
+            )
+        for field_name in (
+            "body_enabled",
+            "screen_bevel_enabled",
+            "bevel_segments",
+            "curve_vertices",
+            "curve_enabled",
+        ):
+            if getattr(round_tripped, field_name) != getattr(parameters, field_name):
+                raise AssertionError(f"Parameter round-trip mismatch: {field_name}")
+        if round_tripped.curve_object is not curve:
+            raise AssertionError("Parameter round-trip mismatch: curve_object")
+        for actual_component, expected_component in zip(
+            round_tripped.curve_axis,
+            parameters.curve_axis,
+        ):
+            _assert_close(actual_component, expected_component)
+
+        invalid_parameters = (
+            (replace(parameters, width_mm=0.0), "Width"),
+            (replace(parameters, height_mm=-1.0), "Height"),
+            (replace(parameters, bevel_segments=0), "Bevel Segments"),
+            (replace(parameters, curve_vertices=1), "Curve Vertices"),
+            (replace(parameters, bevel_shape=-0.01), "Bevel Shape"),
+            (replace(parameters, bevel_shape=1.01), "Bevel Shape"),
+        )
+        for invalid, message in invalid_parameters:
+            _assert_raises(
+                lambda invalid=invalid: apply_device_parameters(screen, invalid),
+                ScreenSyncError,
+                message,
+            )
+    finally:
+        apply_device_parameters(screen, original_parameters)
+        bpy.data.objects.remove(curve, do_unlink=True)
+        if curve_data.users == 0:
+            bpy.data.curves.remove(curve_data)
+
+
+def _remove_generated_device(screen):
+    mesh = screen.data
+    material = _material(screen)
+    bpy.data.objects.remove(screen, do_unlink=True)
+    if mesh.users == 0:
+        bpy.data.meshes.remove(mesh)
+    if material.users == 0:
+        bpy.data.materials.remove(material)
+
+
+def _assert_direct_device_creation(screen_service, source):
+    from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
+    from figma_screen_sync.device_parameters import DeviceParameters
+    from figma_screen_sync.models import ScreenSource
+    from figma_screen_sync.screen_service import (
+        ScreenSyncError,
+        create_device,
+        spawn_device,
+    )
+
+    parameters = DeviceParameters(width_mm=120.0, height_mm=80.0)
+    source_material = bpy.data.materials["CID_Screen"]
+    body_material = bpy.data.materials["CID_Body"]
+    screen_bevel_material = bpy.data.materials["CID_ScreenBevel.001"]
+    source_image_state = _image_node_state(source_material)
+    resource_collection = bpy.data.collections[RESOURCE_COLLECTION_NAME]
+    spawned_devices = []
+    try:
+        first_device = spawn_device(parameters)
+        spawned_devices.append(first_device)
+        if (
+            first_device.hide_viewport
+            or first_device.hide_render
+            or first_device.hide_get()
+            or not first_device.select_get()
+            or bpy.context.view_layer.objects.active is not first_device
+        ):
+            raise AssertionError("First direct device is not visible and selected")
+
+        second_device = spawn_device(parameters)
+        spawned_devices.append(second_device)
+        if (
+            second_device.hide_viewport
+            or second_device.hide_render
+            or second_device.hide_get()
+            or not second_device.select_get()
+            or bpy.context.view_layer.objects.active is not second_device
+        ):
+            raise AssertionError("Second direct device is not visible and selected")
+
+        if first_device.name == second_device.name:
+            raise AssertionError("Direct devices reused an object name")
+        first_material = _material(first_device)
+        second_material = _material(second_device)
+        if first_material is second_material:
+            raise AssertionError("Direct devices share CID_Screen copies")
+        if first_material is source_material or second_material is source_material:
+            raise AssertionError("Direct device reused canonical CID_Screen")
+        if _image_node_state(first_material) != source_image_state:
+            raise AssertionError("First direct device changed default screen appearance")
+        if _image_node_state(second_material) != source_image_state:
+            raise AssertionError("Second direct device changed default screen appearance")
+
+        for device in spawned_devices:
+            inputs = device.modifiers["ScreenCreation"].properties.inputs
+            if inputs.Socket_14.value is not screen_bevel_material:
+                raise AssertionError("Direct device copied screen-bevel material")
+            if inputs.Socket_15.value is not body_material:
+                raise AssertionError("Direct device copied body material")
+            if device.name not in bpy.context.scene.objects:
+                raise AssertionError("Direct device is not in the active scene")
+            if resource_collection.objects.get(device.name) is device:
+                raise AssertionError("Direct device was placed in template resources")
+            if device.get("screen_sync_generated_by") != "figma_screen_sync":
+                raise AssertionError("Direct device is missing generated metadata")
+            if device.get("screen_sync_source_kind") != "manual":
+                raise AssertionError("Direct device is missing manual source metadata")
+            if device.get(GENERATED_IMAGE_KEY) is not None:
+                raise AssertionError("Direct device requires generated image metadata")
+            ownership_id = device.get(OWNERSHIP_KEY)
+            if not isinstance(ownership_id, str) or not ownership_id:
+                raise AssertionError("Direct device is missing ownership metadata")
+            if _material(device).get(OWNERSHIP_KEY) != ownership_id:
+                raise AssertionError("Direct device does not own its screen material")
+            owned_datablocks = screen_service._resolve_owned_datablocks(device)
+            if owned_datablocks.material is not _material(device):
+                raise AssertionError("Direct device ownership resolved wrong material")
+            if owned_datablocks.image is not None:
+                raise AssertionError("Direct device unexpectedly owns an image")
+    finally:
+        for device in reversed(spawned_devices):
+            _remove_generated_device(device)
+
+    failure_stages = (
+        ("_copy_device_mesh", "object"),
+        ("_link_device_to_active_scene", "mesh"),
+        ("_image_node", "material"),
+    )
+    for attribute_name, stage_name in failure_stages:
+        inventory_before = _inventory()
+        original = getattr(screen_service, attribute_name)
+
+        def fail_creation_stage(*_args, stage_name=stage_name, **_kwargs):
+            raise RuntimeError(f"controlled failure after {stage_name} creation")
+
+        setattr(screen_service, attribute_name, fail_creation_stage)
+        try:
+            _assert_raises(
+                lambda: spawn_device(parameters),
+                RuntimeError,
+                f"controlled failure after {stage_name} creation",
+            )
+        finally:
+            setattr(screen_service, attribute_name, original)
+        inventory_after = _inventory()
+        if inventory_after != inventory_before:
+            raise AssertionError(
+                f"Failure after {stage_name} creation leaked datablocks"
+            )
+
+    inventory_before_invalid_image = _inventory()
+    invalid_image = bpy.data.images.new("Screen Sync Invalid Device Image", 16, 16)
+    _assert_raises(
+        lambda: create_device(
+            parameters,
+            source=ScreenSource(kind="manual", frame_name="Invalid Image Device"),
+            image=invalid_image,
+        ),
+        ScreenSyncError,
+        "Pixel Size",
+    )
+    if _inventory() != inventory_before_invalid_image:
+        raise AssertionError("Invalid image metadata left an orphan image")
+
+
 class _PanelLayout:
     def __init__(self):
         self.operations = []
@@ -3263,6 +3529,8 @@ def main():
     if str(ADDON_ROOT) not in sys.path:
         sys.path.insert(0, str(ADDON_ROOT))
 
+    from figma_screen_sync.device_parameters import DeviceParameters
+
     _assert_blank_start_initializes_template()
     _assert_template_resource_blank_initialization()
     _assert_template_resource_ensure_edge_cases()
@@ -3303,7 +3571,9 @@ def main():
         import_local_image,
         validate_source_contract,
     )
+    from figma_screen_sync.template_resources import restore_bundled_template
 
+    restore_bundled_template()
     _assert_addon_registration_and_lifecycle()
 
     contract = validate_source_contract()
@@ -3321,6 +3591,8 @@ def main():
         raise AssertionError("Source fixture material must use nodes")
     _assert_v01d_source_contract(contract)
     _assert_validation_requires_use_nodes(screen_service, ScreenSyncError)
+    _assert_device_parameter_round_trip(source)
+    _assert_direct_device_creation(screen_service, source)
 
     payload_a = _payload("1:2", "Primary Screen")
     payload_b = _payload("1:3", "Secondary Screen")

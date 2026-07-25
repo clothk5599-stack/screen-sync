@@ -10,6 +10,7 @@ addon_files=(
   bridge.py
   constants.py
   conversion.py
+  device_parameters.py
   models.py
   naming.py
   operators.py
