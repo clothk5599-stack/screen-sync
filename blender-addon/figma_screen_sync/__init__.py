@@ -185,6 +185,7 @@ def _main_thread_timer():
 
 def _register_scene_properties() -> None:
     from bpy.props import BoolProperty, StringProperty
+    from .device_properties import register_device_properties
 
     bpy.types.Scene.screen_sync_connection_status = StringProperty(
         name="Connection Status",
@@ -204,11 +205,15 @@ def _register_scene_properties() -> None:
         get=_get_lock_physical_size,
         set=_set_lock_physical_size,
     )
+    register_device_properties()
 
 
 def _unregister_scene_properties() -> None:
     if bpy is None:
         return
+    from .device_properties import unregister_device_properties
+
+    unregister_device_properties()
     for property_name in (
         "screen_sync_lock_physical_size",
         "screen_sync_import_path",

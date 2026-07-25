@@ -11,6 +11,7 @@ addon_files=(
   constants.py
   conversion.py
   device_parameters.py
+  device_properties.py
   models.py
   naming.py
   operators.py

@@ -28,6 +28,29 @@ IMAGE_FIXTURE = SCREEN_SYNC_ROOT / "fixtures" / "screen-320x180.png"
 OWNERSHIP_KEY = "screen_sync_ownership_id"
 GENERATED_MATERIAL_KEY = "screen_sync_generated_material"
 GENERATED_IMAGE_KEY = "screen_sync_generated_image"
+DEVICE_PROPERTY_NAMES = (
+    "screen_sync_device_width_mm",
+    "screen_sync_device_height_mm",
+    "screen_sync_device_body_enabled",
+    "screen_sync_device_screen_bevel_enabled",
+    "screen_sync_device_screen_bevel_mm",
+    "screen_sync_device_device_thickness_mm",
+    "screen_sync_device_thickness_scale",
+    "screen_sync_device_bevel_amount_mm",
+    "screen_sync_device_bevel_segments",
+    "screen_sync_device_bevel_shape",
+    "screen_sync_device_curve_vertices",
+    "screen_sync_device_curve_enabled",
+    "screen_sync_device_curve_object",
+    "screen_sync_device_curve_axis",
+)
+SCENE_PROPERTY_NAMES = (
+    "screen_sync_connection_status",
+    "screen_sync_last_message",
+    "screen_sync_import_path",
+    "screen_sync_lock_physical_size",
+    *DEVICE_PROPERTY_NAMES,
+)
 
 
 def _payload(node_id, frame_name, width_px=320, height_px=180):
@@ -2642,6 +2665,374 @@ def _assert_v01d_source_contract(contract, scene=None):
             raise AssertionError(f"Explicit UI label: {socket_id}")
 
 
+def _assert_device_parameters_equal(actual, expected, message):
+    float_fields = (
+        "width_mm",
+        "height_mm",
+        "screen_bevel_mm",
+        "device_thickness_mm",
+        "thickness_scale",
+        "bevel_amount_mm",
+        "bevel_shape",
+    )
+    exact_fields = (
+        "body_enabled",
+        "screen_bevel_enabled",
+        "bevel_segments",
+        "curve_vertices",
+        "curve_enabled",
+    )
+    for field_name in float_fields:
+        try:
+            _assert_close(
+                getattr(actual, field_name),
+                getattr(expected, field_name),
+            )
+        except AssertionError as error:
+            raise AssertionError(f"{message}: {field_name}") from error
+    for field_name in exact_fields:
+        if getattr(actual, field_name) != getattr(expected, field_name):
+            raise AssertionError(f"{message}: {field_name}")
+    if actual.curve_object is not expected.curve_object:
+        raise AssertionError(f"{message}: curve_object")
+    for actual_component, expected_component in zip(
+        actual.curve_axis,
+        expected.curve_axis,
+    ):
+        try:
+            _assert_close(actual_component, expected_component)
+        except AssertionError as error:
+            raise AssertionError(f"{message}: curve_axis") from error
+
+
+def _parameters_from_scene_properties(scene):
+    from figma_screen_sync.device_parameters import DeviceParameters
+
+    return DeviceParameters(
+        **{
+            property_name.removeprefix("screen_sync_device_"): getattr(
+                scene,
+                property_name,
+            )
+            for property_name in DEVICE_PROPERTY_NAMES
+        }
+    )
+
+
+def _assert_device_property_metadata():
+    expected_metadata = {
+        "screen_sync_device_width_mm": (
+            "Width (mm)",
+            "Physical device width in millimeters",
+            "FLOAT",
+            0,
+        ),
+        "screen_sync_device_height_mm": (
+            "Height (mm)",
+            "Physical device height in millimeters",
+            "FLOAT",
+            0,
+        ),
+        "screen_sync_device_body_enabled": (
+            "Body On/Off",
+            "Show or hide the device body",
+            "BOOLEAN",
+            0,
+        ),
+        "screen_sync_device_screen_bevel_enabled": (
+            "Screen Bevel On/Off",
+            "Show or hide the screen bevel",
+            "BOOLEAN",
+            0,
+        ),
+        "screen_sync_device_screen_bevel_mm": (
+            "Screen Bevel (mm)",
+            "Screen bevel size in millimeters",
+            "FLOAT",
+            0,
+        ),
+        "screen_sync_device_device_thickness_mm": (
+            "Device Thickness (mm)",
+            "Physical device thickness in millimeters",
+            "FLOAT",
+            0,
+        ),
+        "screen_sync_device_thickness_scale": (
+            "Thickness Scale",
+            "Scale applied to device thickness",
+            "FLOAT",
+            0,
+        ),
+        "screen_sync_device_bevel_amount_mm": (
+            "Bevel Amount (mm)",
+            "Edge bevel amount in millimeters",
+            "FLOAT",
+            0,
+        ),
+        "screen_sync_device_bevel_segments": (
+            "Bevel Segments",
+            "Number of edge bevel segments",
+            "INT",
+            0,
+        ),
+        "screen_sync_device_bevel_shape": (
+            "Bevel Shape",
+            "Shape of the edge bevel profile",
+            "FLOAT",
+            0,
+        ),
+        "screen_sync_device_curve_vertices": (
+            "X/Y Vertices",
+            "Number of vertices used for curve deformation",
+            "INT",
+            0,
+        ),
+        "screen_sync_device_curve_enabled": (
+            "Enable",
+            "Enable curve deformation",
+            "BOOLEAN",
+            0,
+        ),
+        "screen_sync_device_curve_object": (
+            "Curve Object",
+            "Curve object used to deform the device",
+            "POINTER",
+            0,
+        ),
+        "screen_sync_device_curve_axis": (
+            "Axis",
+            "Axis used for curve deformation",
+            "FLOAT",
+            3,
+        ),
+    }
+    for property_name, expected in expected_metadata.items():
+        property_definition = bpy.types.Scene.bl_rna.properties[property_name]
+        actual = (
+            property_definition.name,
+            property_definition.description,
+            property_definition.type,
+            getattr(property_definition, "array_length", 0),
+        )
+        if actual != expected:
+            raise AssertionError(
+                f"Scene property metadata mismatch: {property_name} "
+                f"expected={expected!r} actual={actual!r}"
+            )
+    curve_property = bpy.types.Scene.bl_rna.properties[
+        "screen_sync_device_curve_object"
+    ]
+    if curve_property.fixed_type.identifier != "Object":
+        raise AssertionError("Curve Object is not an Object pointer property")
+
+
+def _set_scene_device_parameters(scene, parameters):
+    for property_name in DEVICE_PROPERTY_NAMES:
+        field_name = property_name.removeprefix("screen_sync_device_")
+        setattr(scene, property_name, getattr(parameters, field_name))
+
+
+def _assert_device_property_bridge():
+    import figma_screen_sync as addon
+    import figma_screen_sync.device_properties as device_properties
+    from figma_screen_sync.device_parameters import (
+        DeviceParameters,
+        read_device_parameters,
+    )
+    from figma_screen_sync.screen_service import spawn_device
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    addon.unregister()
+    addon.register()
+    descriptor, output_name = tempfile.mkstemp(
+        prefix="screen-sync-device-properties-",
+        suffix=".blend",
+    )
+    os.close(descriptor)
+    output_path = Path(output_name)
+    generated_device = None
+    try:
+        scene = bpy.context.scene
+        _assert_device_property_metadata()
+        _assert_device_parameters_equal(
+            device_properties.parameters_from_context(bpy.context),
+            DeviceParameters(),
+            "Blank-file scene defaults do not match v01d",
+        )
+        _assert_device_parameters_equal(
+            _parameters_from_scene_properties(scene),
+            DeviceParameters(),
+            "Registered scene property defaults do not match v01d",
+        )
+
+        curve_data = bpy.data.curves.new(
+            "Screen Sync Default Curve",
+            type="CURVE",
+        )
+        curve = bpy.data.objects.new("Screen Sync Default Curve", curve_data)
+        scene.collection.objects.link(curve)
+        curve_name = curve.name
+        next_device_parameters = DeviceParameters(
+            width_mm=123.0,
+            height_mm=71.0,
+            body_enabled=False,
+            screen_bevel_enabled=False,
+            screen_bevel_mm=4.0,
+            device_thickness_mm=13.0,
+            thickness_scale=1.4,
+            bevel_amount_mm=0.8,
+            bevel_segments=7,
+            bevel_shape=0.3,
+            curve_vertices=16,
+            curve_enabled=True,
+            curve_object=curve,
+            curve_axis=(0.0, 1.0, 0.0),
+        )
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = None
+        _set_scene_device_parameters(scene, next_device_parameters)
+        _assert_device_parameters_equal(
+            device_properties.parameters_from_context(bpy.context),
+            next_device_parameters,
+            "Next-device properties were not stored in the scene",
+        )
+
+        save_result = bpy.ops.wm.save_as_mainfile(
+            filepath=str(output_path),
+            check_existing=False,
+        )
+        if save_result != {"FINISHED"}:
+            raise AssertionError(
+                f"Device property persistence save failed: {save_result}"
+            )
+        bpy.ops.wm.open_mainfile(filepath=str(output_path))
+        scene = bpy.context.scene
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = None
+        reopened_curve = bpy.data.objects.get(curve_name)
+        if reopened_curve is None:
+            raise AssertionError("Save/reopen lost the next-device curve object")
+        persisted_parameters = replace(
+            next_device_parameters,
+            curve_object=reopened_curve,
+        )
+        _assert_device_parameters_equal(
+            device_properties.parameters_from_context(bpy.context),
+            persisted_parameters,
+            "Save/reopen lost next-device scene defaults",
+        )
+
+        selected_parameters = DeviceParameters(
+            width_mm=90.0,
+            height_mm=55.0,
+            body_enabled=True,
+            screen_bevel_enabled=True,
+            screen_bevel_mm=2.5,
+            device_thickness_mm=8.0,
+            thickness_scale=0.9,
+            bevel_amount_mm=0.2,
+            bevel_segments=4,
+            bevel_shape=0.6,
+            curve_vertices=8,
+            curve_enabled=False,
+            curve_object=None,
+            curve_axis=(1.0, 0.0, 0.0),
+        )
+        generated_device = spawn_device(selected_parameters)
+        if (
+            device_properties.active_generated_device(bpy.context)
+            is not generated_device
+        ):
+            raise AssertionError("Active generated device was not detected")
+        _assert_device_parameters_equal(
+            device_properties.parameters_from_context(bpy.context),
+            selected_parameters,
+            "Selected-device getters did not read the modifier",
+        )
+        _assert_device_parameters_equal(
+            _parameters_from_scene_properties(scene),
+            selected_parameters,
+            "Scene properties did not expose selected-device values",
+        )
+
+        updated_parameters = DeviceParameters(
+            width_mm=140.0,
+            height_mm=84.0,
+            body_enabled=False,
+            screen_bevel_enabled=False,
+            screen_bevel_mm=6.0,
+            device_thickness_mm=15.0,
+            thickness_scale=1.6,
+            bevel_amount_mm=1.2,
+            bevel_segments=9,
+            bevel_shape=0.25,
+            curve_vertices=20,
+            curve_enabled=True,
+            curve_object=reopened_curve,
+            curve_axis=(0.0, 0.0, 1.0),
+        )
+        _set_scene_device_parameters(scene, updated_parameters)
+        _assert_device_parameters_equal(
+            read_device_parameters(generated_device),
+            updated_parameters,
+            "Selected-device setters did not update the modifier",
+        )
+
+        original_apply_device_parameters = (
+            device_properties.apply_device_parameters
+        )
+        recursive_apply_calls = []
+
+        def recursively_assign_width(screen, parameters):
+            recursive_apply_calls.append(screen)
+            scene.screen_sync_device_width_mm = parameters.width_mm
+            original_apply_device_parameters(screen, parameters)
+
+        device_properties.apply_device_parameters = recursively_assign_width
+        try:
+            scene.screen_sync_device_width_mm = 141.0
+        finally:
+            device_properties.apply_device_parameters = (
+                original_apply_device_parameters
+            )
+        if recursive_apply_calls != [generated_device]:
+            raise AssertionError("Recursive device update was not coalesced")
+        _assert_close(
+            read_device_parameters(generated_device).width_mm,
+            141.0,
+        )
+
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = None
+        _assert_device_parameters_equal(
+            device_properties.parameters_from_context(bpy.context),
+            persisted_parameters,
+            "Deselection did not restore next-device scene defaults",
+        )
+
+        generated_device.select_set(True)
+        bpy.context.view_layer.objects.active = generated_device
+        bpy.data.objects.remove(generated_device, do_unlink=True)
+        generated_device = None
+        _assert_device_parameters_equal(
+            device_properties.parameters_from_context(bpy.context),
+            persisted_parameters,
+            "Device deletion did not restore next-device scene defaults",
+        )
+
+        bpy.data.objects.remove(reopened_curve, do_unlink=True)
+        _assert_device_parameters_equal(
+            device_properties.parameters_from_context(bpy.context),
+            replace(persisted_parameters, curve_object=None),
+            "Deleted curve default did not resolve safely",
+        )
+    finally:
+        if generated_device is not None:
+            bpy.data.objects.remove(generated_device, do_unlink=True)
+        output_path.unlink(missing_ok=True)
+        addon.unregister()
+
+
 def _assert_device_parameter_round_trip(screen):
     from figma_screen_sync.device_parameters import (
         DeviceParameters,
@@ -3178,12 +3569,7 @@ def _assert_unregistered_addon_state(
         raise AssertionError("Add-on cleanup left the panel registered")
     if getattr(bpy.types, "SCREEN_SYNC_OT_restore_template", None) is not None:
         raise AssertionError("Add-on cleanup left the restore operator registered")
-    for property_name in (
-        "screen_sync_connection_status",
-        "screen_sync_last_message",
-        "screen_sync_import_path",
-        "screen_sync_lock_physical_size",
-    ):
+    for property_name in SCENE_PROPERTY_NAMES:
         if hasattr(bpy.types.Scene, property_name):
             raise AssertionError(f"Add-on cleanup left scene property: {property_name}")
 
@@ -3504,12 +3890,7 @@ def _assert_addon_registration_and_lifecycle():
 
         scene = bpy.context.scene
         for target_scene in (scene, other_scene):
-            for property_name in (
-                "screen_sync_connection_status",
-                "screen_sync_last_message",
-                "screen_sync_import_path",
-                "screen_sync_lock_physical_size",
-            ):
+            for property_name in SCENE_PROPERTY_NAMES:
                 if not hasattr(target_scene, property_name):
                     raise AssertionError(
                         f"Missing registered scene property: {property_name}"
@@ -3747,6 +4128,11 @@ def _assert_addon_registration_and_lifecycle():
         addon.register()
         if not bpy.app.timers.is_registered(addon._main_thread_timer):
             raise AssertionError("Reloaded add-on did not register its timer")
+        for property_name in DEVICE_PROPERTY_NAMES:
+            if not hasattr(bpy.context.scene, property_name):
+                raise AssertionError(
+                    f"Reloaded add-on lost scene property: {property_name}"
+                )
         _require_registered_load_handler(addon)
         _require_registered_exit_handler(addon)
         if bpy.app.timers.is_registered(old_timer):
@@ -3787,6 +4173,7 @@ def main():
     _assert_figma_textures_persist_beside_saved_blend()
     _assert_generated_screen_visibility()
     _assert_restore_operator_lifecycle_and_ui()
+    _assert_device_property_bridge()
 
     fixture_path = Path(os.environ["SCREEN_SYNC_BLEND_FIXTURE"])
     fixture_mtime_ns = fixture_path.stat().st_mtime_ns

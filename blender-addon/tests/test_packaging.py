@@ -19,6 +19,7 @@ EXPECTED_BLENDER_ADDON_ARCHIVE = [
     "figma_screen_sync/constants.py",
     "figma_screen_sync/conversion.py",
     "figma_screen_sync/device_parameters.py",
+    "figma_screen_sync/device_properties.py",
     "figma_screen_sync/models.py",
     "figma_screen_sync/naming.py",
     "figma_screen_sync/operators.py",
@@ -49,6 +50,12 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(
                 archive.namelist().count(
                     "figma_screen_sync/device_parameters.py"
+                ),
+                1,
+            )
+            self.assertEqual(
+                archive.namelist().count(
+                    "figma_screen_sync/device_properties.py"
                 ),
                 1,
             )
