@@ -137,7 +137,7 @@ class PackagingTests(unittest.TestCase):
         readme = README.read_text(encoding="utf-8")
 
         self.assertNotIn("delivery report", readme)
-        self.assertIn("Passed: `38` tests (`OK`)", readme)
+        self.assertIn("Passed: `39` tests (`OK`)", readme)
         self.assertIn("`SCREEN_SYNC_BLENDER_INTEGRATION_PASS`", readme)
         self.assertIn("`SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`", readme)
         self.assertIn("Passed: `21/21`", readme)

@@ -258,7 +258,7 @@ cleanup before the new file loads.
 
 | Check | Result |
 | --- | --- |
-| Python add-on tests | Passed: `38` tests (`OK`), including the release package and README assertions. |
+| Python add-on tests | Passed: `39` tests (`OK`), including the release package and README assertions. |
 | Blender fixture integration | Passed with Blender 5.2.0 LTS; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` for automated device acceptance. |
 | Bundled template library | Passed with bundled template version `1.1.0`; output included `SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`. |
 | Package build and ZIP integrity | Passed under `umask 022` and `umask 077` with byte-identical archives, safe allowlisted paths, `unzip -t` success, and `SCREEN_SYNC_ARCHIVE_MATRIX_PASS`. |
