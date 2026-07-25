@@ -25,6 +25,7 @@ from .screen_service import (
     ScreenSyncError,
     import_local_image,
     make_generated_screen_visible,
+    rollback_generated_device,
     spawn_device,
     validate_source_contract,
 )
@@ -44,6 +45,46 @@ def _screen_dimensions(screen) -> tuple[float, float]:
 
 def _millimeters(value: float) -> str:
     return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def _spawn_error_message(stage: str, error: Exception) -> str:
+    detail = _sanitize_error(error)
+    parameter_guidance = (
+        (
+            "Width must be greater than zero",
+            "Check Width (mm); it must be greater than zero.",
+        ),
+        (
+            "Height must be greater than zero",
+            "Check Height (mm); it must be greater than zero.",
+        ),
+        (
+            "Bevel Segments must be at least 1",
+            "Check Bevel Segments; it must be at least 1.",
+        ),
+        (
+            "Curve Vertices must be at least 2",
+            "Check X/Y Vertices; it must be at least 2.",
+        ),
+        (
+            "Bevel Shape must be between 0.0 and 1.0",
+            "Check Bevel Shape; it must be between 0.0 and 1.0.",
+        ),
+    )
+    if stage == "placement":
+        guidance = "Check that the active scene collection is editable, then try again."
+    elif stage == "parameters":
+        guidance = "Check the named device parameters, then try again."
+    else:
+        guidance = next(
+            (
+                candidate_guidance
+                for error_text, candidate_guidance in parameter_guidance
+                if error_text in detail
+            ),
+            "Restore Bundled Template, then try again.",
+        )
+    return f"Device spawn failed: {guidance}"
 
 
 def place_generated_screen_in_active_scene(screen, scene) -> None:
@@ -160,13 +201,23 @@ class SCREEN_SYNC_OT_spawn_device(bpy.types.Operator):
         return context is not None and getattr(context, "scene", None) is not None
 
     def execute(self, context):
+        screen = None
+        stage = "template"
         try:
             ensure_template_resources()
+            stage = "parameters"
             parameters = parameters_from_context(context)
+            stage = "creation"
             screen = spawn_device(parameters)
+            stage = "placement"
             place_generated_screen_in_active_scene(screen, context.scene)
         except Exception as error:
-            message = f"Device spawn failed: {_sanitize_error(error)}"
+            if screen is not None:
+                try:
+                    rollback_generated_device(screen)
+                except Exception:
+                    pass
+            message = _spawn_error_message(stage, error)
             context.scene.screen_sync_last_message = message
             self.report({"ERROR"}, message)
             return {"CANCELLED"}

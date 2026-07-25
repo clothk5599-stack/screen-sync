@@ -3702,6 +3702,124 @@ class _PanelLayout:
         self.properties.append((owner, property_name, kwargs.get("text")))
 
 
+def _curated_panel_draw_sequence(layout):
+    sequence = []
+    section_labels = {
+        "Device",
+        "Device Dimensions (mm)",
+        "Edge Bevel",
+        "Curve Deform",
+    }
+    operator_ids = {
+        "screen_sync.start_bridge",
+        "screen_sync.import_image",
+        "screen_sync.spawn_device",
+    }
+    for operation in layout.operations:
+        if (
+            isinstance(operation, tuple)
+            and operation[0] == "operator"
+            and operation[1] in operator_ids
+        ):
+            sequence.append(operation)
+        elif (
+            isinstance(operation, tuple)
+            and operation[0] == "label"
+            and (
+                operation[1] in section_labels
+                or operation[1].startswith("Selected Device: ")
+            )
+        ):
+            sequence.append(operation)
+    return tuple(sequence)
+
+
+def _assert_spawn_placement_rollback(operators):
+    from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
+
+    inventory_before = _inventory()
+    canonical_resources = {
+        "source": bpy.data.objects["ScreenCreator_Base"],
+        "screen": bpy.data.materials["CID_Screen"],
+        "body": bpy.data.materials["CID_Body"],
+        "screen_bevel": bpy.data.materials["CID_ScreenBevel.001"],
+        "collection": bpy.data.collections[RESOURCE_COLLECTION_NAME],
+    }
+    captured = {}
+    original_placement = operators.place_generated_screen_in_active_scene
+
+    def fail_active_scene_placement(screen, _scene):
+        material = _material(screen)
+        image = bpy.data.images.new("Screen Sync Placement Rollback Image", 16, 16)
+        ownership_id = screen[OWNERSHIP_KEY]
+        image["screen_sync_generated_by"] = "figma_screen_sync"
+        image[OWNERSHIP_KEY] = ownership_id
+        material.node_tree.nodes["Image Texture"].image = image
+        screen[GENERATED_IMAGE_KEY] = image.name
+        captured.update(
+            object_name=screen.name,
+            mesh_name=screen.data.name,
+            material_name=material.name,
+            image_name=image.name,
+            metadata=_test_id_metadata(screen),
+        )
+        raise RuntimeError("controlled active-scene placement failure")
+
+    operators.place_generated_screen_in_active_scene = fail_active_scene_placement
+    try:
+        try:
+            result = bpy.ops.screen_sync.spawn_device()
+        except RuntimeError as error:
+            expected_message = (
+                "Device spawn failed: Check that the active scene collection is "
+                "editable, then try again."
+            )
+            if expected_message not in str(error):
+                raise AssertionError(
+                    "Placement failure reported the wrong spawn error"
+                ) from error
+            result = {"CANCELLED"}
+    finally:
+        operators.place_generated_screen_in_active_scene = original_placement
+
+    if result != {"CANCELLED"}:
+        raise AssertionError(f"Placement failure did not cancel: {result}")
+    if not captured:
+        raise AssertionError("Placement failure did not run after spawn_device")
+    if _inventory() != inventory_before:
+        raise AssertionError("Placement failure leaked generated datablocks")
+    if bpy.data.objects.get(captured["object_name"]) is not None:
+        raise AssertionError("Placement failure retained the generated object")
+    if bpy.data.meshes.get(captured["mesh_name"]) is not None:
+        raise AssertionError("Placement failure retained the copied mesh")
+    if bpy.data.materials.get(captured["material_name"]) is not None:
+        raise AssertionError("Placement failure retained the owned CID_Screen material")
+    if bpy.data.images.get(captured["image_name"]) is not None:
+        raise AssertionError("Placement failure retained the owned image")
+    if any(
+        collection.objects.get(captured["object_name"]) is not None
+        for collection in bpy.data.collections
+    ):
+        raise AssertionError("Placement failure retained generated object links")
+    if not any(
+        key == OWNERSHIP_KEY and value.startswith("'")
+        for key, value in captured["metadata"]
+    ):
+        raise AssertionError("Placement failure fixture did not capture ownership metadata")
+    for resource_name, resource in canonical_resources.items():
+        current = {
+            "source": bpy.data.objects,
+            "screen": bpy.data.materials,
+            "body": bpy.data.materials,
+            "screen_bevel": bpy.data.materials,
+            "collection": bpy.data.collections,
+        }[resource_name].get(resource.name)
+        if current is not resource:
+            raise AssertionError(
+                f"Placement rollback altered canonical resource: {resource_name}"
+            )
+
+
 def _assert_spawn_operator_and_curated_panel():
     import figma_screen_sync as addon
     import figma_screen_sync.operators as operators
@@ -3729,29 +3847,22 @@ def _assert_spawn_operator_and_curated_panel():
             SimpleNamespace(layout=next_device_layout),
             bpy.context,
         )
-        expected_sections = (
-            "Device",
-            "Device Dimensions (mm)",
-            "Edge Bevel",
-            "Curve Deform",
+        expected_next_device_sequence = (
+            ("operator", "screen_sync.start_bridge"),
+            ("operator", "screen_sync.import_image"),
+            ("label", "Device"),
+            ("label", "Device Dimensions (mm)"),
+            ("label", "Edge Bevel"),
+            ("label", "Curve Deform"),
+            ("operator", "screen_sync.spawn_device"),
         )
-        section_positions = [
-            next_device_layout.operations.index(("label", section))
-            for section in expected_sections
-        ]
-        if section_positions != sorted(section_positions):
-            raise AssertionError("Panel sections are not in the approved order")
-        ordered_controls = (
-            "screen_sync.start_bridge",
-            "screen_sync.import_image",
-            "screen_sync.spawn_device",
-        )
-        control_positions = [
-            next_device_layout.operations.index(("operator", operator_id))
-            for operator_id in ordered_controls
-        ]
-        if control_positions != sorted(control_positions):
-            raise AssertionError("Panel connection, import, and spawn order is incorrect")
+        if (
+            _curated_panel_draw_sequence(next_device_layout)
+            != expected_next_device_sequence
+        ):
+            raise AssertionError(
+                "Panel did not render the approved next-device draw sequence"
+            )
         expected_properties = (
             "screen_sync_device_body_enabled",
             "screen_sync_device_screen_bevel_enabled",
@@ -3865,13 +3976,33 @@ def _assert_spawn_operator_and_curated_panel():
             raise AssertionError("Selected-device mode omitted the device status")
         if "Source: manual — Device" not in selected_device_layout.labels:
             raise AssertionError("Selected-device mode omitted the source summary")
+        expected_selected_device_sequence = (
+            ("operator", "screen_sync.start_bridge"),
+            ("operator", "screen_sync.import_image"),
+            ("label", "Device"),
+            ("label", "Device Dimensions (mm)"),
+            ("label", "Edge Bevel"),
+            ("label", "Curve Deform"),
+            ("label", f"Selected Device: {spawned_device.name}"),
+        )
+        if (
+            _curated_panel_draw_sequence(selected_device_layout)
+            != expected_selected_device_sequence
+        ):
+            raise AssertionError(
+                "Panel did not render the approved selected-device draw sequence"
+            )
+
+        _assert_spawn_placement_rollback(operators)
 
         inventory_before_invalid_parameters = _inventory()
         original_parameters_from_context = operators.parameters_from_context
         operators.parameters_from_context = lambda _context: DeviceParameters(
             width_mm=0.0,
         )
-        invalid_message = "Device spawn failed: Width must be greater than zero"
+        invalid_message = (
+            "Device spawn failed: Check Width (mm); it must be greater than zero."
+        )
         try:
             try:
                 invalid_result = bpy.ops.screen_sync.spawn_device()
@@ -3905,8 +4036,7 @@ def _assert_spawn_operator_and_curated_panel():
             )
 
         initialization_message = (
-            "Device spawn failed: Bundled template resource library is unavailable. "
-            "Reinstall Figma Screen Sync."
+            "Device spawn failed: Restore Bundled Template, then try again."
         )
         operators.ensure_template_resources = fail_template_initialization
         try:

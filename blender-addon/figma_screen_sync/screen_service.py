@@ -304,6 +304,15 @@ def spawn_device(parameters: DeviceParameters) -> bpy.types.Object:
     )
 
 
+def rollback_generated_device(screen) -> None:
+    owned_datablocks = _resolve_owned_datablocks(screen)
+    mesh = screen.data
+    _remove_object(screen)
+    _remove_mesh(mesh)
+    _remove_material(owned_datablocks.material)
+    _remove_image(owned_datablocks.image)
+
+
 def _modifier_input(modifier, socket_id):
     try:
         input_socket = getattr(modifier.properties.inputs, socket_id)
