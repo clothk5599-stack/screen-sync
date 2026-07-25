@@ -112,12 +112,16 @@ def _exit_pre_handler(_unused) -> None:
 def _active_linked_screen():
     if bpy is None:
         return None
+    from .screen_service import is_generated_device_compatible
+
     screen = bpy.context.view_layer.objects.active
     if screen is None:
         return None
     if screen.get(_GENERATED_BY_KEY) != _GENERATED_BY_VALUE:
         return None
     if screen.get("screen_sync_source_kind") != _FIGMA_SOURCE_KIND:
+        return None
+    if not is_generated_device_compatible(screen):
         return None
     return screen
 
@@ -169,11 +173,9 @@ def _main_thread_timer():
     if payload is not None:
         scene = bpy.context.scene
         try:
-            from .operators import place_generated_screen_in_active_scene
             from .screen_service import create_or_update_screen
 
             screen = create_or_update_screen(payload)
-            place_generated_screen_in_active_scene(screen, scene)
         except Exception as error:
             scene.screen_sync_last_message = (
                 f"Screen sync failed: {_sanitize_error(error)}"

@@ -37,6 +37,8 @@ DEVICE_PROPERTY_NAMES = tuple(
 
 
 def active_generated_device(context) -> bpy.types.Object | None:
+    from .screen_service import is_generated_device_compatible
+
     if context is None:
         return None
     try:
@@ -45,6 +47,8 @@ def active_generated_device(context) -> bpy.types.Object | None:
         if device is None or not device.select_get(view_layer=view_layer):
             return None
         if device.get(_GENERATED_BY_KEY) != _GENERATED_BY_VALUE:
+            return None
+        if not is_generated_device_compatible(device):
             return None
     except (AttributeError, ReferenceError, RuntimeError):
         return None

@@ -53,6 +53,14 @@ def resource_library_path() -> Path:
     return Path(__file__).resolve().parent / "resources" / RESOURCE_LIBRARY_FILENAME
 
 
+def _missing_library_error(library_path: Path) -> ScreenSyncError:
+    return ScreenSyncError(
+        "Bundled template resource library is missing. "
+        "Reinstall the Screen Sync add-on. "
+        f"Expected: {library_path}"
+    )
+
+
 def ensure_template_resources() -> SourceContract:
     try:
         contract = validate_source_contract()
@@ -85,7 +93,7 @@ def restore_bundled_template() -> RestoreResult:
 
     library_path = resource_library_path()
     if not library_path.is_file():
-        raise ScreenSyncError(f"Missing template resource library: {library_path}")
+        raise _missing_library_error(library_path)
 
     inventory_before = _capture_inventory()
     resource_collection = _local_exact_datablock(
@@ -134,7 +142,7 @@ def restore_bundled_template() -> RestoreResult:
 def _append_bundled_template() -> SourceContract:
     library_path = resource_library_path()
     if not library_path.is_file():
-        raise ScreenSyncError(f"Missing template resource library: {library_path}")
+        raise _missing_library_error(library_path)
 
     inventory_before = _capture_inventory()
     existing_collection = _local_exact_datablock(

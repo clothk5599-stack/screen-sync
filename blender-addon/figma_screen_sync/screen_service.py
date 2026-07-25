@@ -7,14 +7,28 @@ import uuid
 import bpy
 
 from .constants import (
+    BEVEL_AMOUNT_SOCKET_ID,
+    BEVEL_SEGMENTS_SOCKET_ID,
+    BEVEL_SHAPE_SOCKET_ID,
+    BODY_ENABLED_SOCKET_ID,
+    BODY_MATERIAL_SOCKET_ID,
+    CURVE_AXIS_SOCKET_ID,
+    CURVE_ENABLED_SOCKET_ID,
+    CURVE_OBJECT_SOCKET_ID,
+    CURVE_VERTICES_SOCKET_ID,
+    DEVICE_THICKNESS_SOCKET_ID,
     GEOMETRY_GROUP_NAME,
     GEOMETRY_MODIFIER_NAME,
     HEIGHT_SOCKET_ID,
     IMAGE_NODE_NAME,
     MATERIAL_SOCKET_ID,
     RESOURCE_COLLECTION_NAME,
+    SCREEN_BEVEL_ENABLED_SOCKET_ID,
+    SCREEN_BEVEL_MATERIAL_SOCKET_ID,
+    SCREEN_BEVEL_SOCKET_ID,
     SOURCE_MATERIAL_NAME,
     SOURCE_OBJECT_NAME,
+    THICKNESS_SCALE_SOCKET_ID,
     WIDTH_SOCKET_ID,
 )
 from .conversion import physical_size_mm
@@ -28,9 +42,162 @@ _GENERATED_BY_VALUE = "figma_screen_sync"
 _OWNERSHIP_KEY = "screen_sync_ownership_id"
 _GENERATED_MATERIAL_KEY = "screen_sync_generated_material"
 _GENERATED_IMAGE_KEY = "screen_sync_generated_image"
+_V01D_INTERFACE_SIGNATURE = (
+    ("SOCKET", "Socket_1", "Geometry", "NodeSocketGeometry", "OUTPUT", None),
+    ("SOCKET", "Socket_14", "CIDScreenBevel", "NodeSocketMaterial", "INPUT", None),
+    ("SOCKET", "Socket_15", "CIDBody", "NodeSocketMaterial", "INPUT", None),
+    ("SOCKET", "Socket_16", "CIDScreen", "NodeSocketMaterial", "INPUT", None),
+    ("SOCKET", "Socket_17", "Body_On/Off", "NodeSocketBool", "INPUT", None),
+    (
+        "SOCKET",
+        "Socket_18",
+        "ScreenBevel_On/Off",
+        "NodeSocketBool",
+        "INPUT",
+        None,
+    ),
+    ("PANEL", 12, "Unit_mm", None, None, None),
+    ("SOCKET", "Socket_2", "Width", "NodeSocketFloat", "INPUT", 12),
+    ("SOCKET", "Socket_3", "Height", "NodeSocketFloat", "INPUT", 12),
+    ("SOCKET", "Socket_4", "ScreenBevel", "NodeSocketFloat", "INPUT", 12),
+    (
+        "SOCKET",
+        "Socket_5",
+        "Device_Tickness",
+        "NodeSocketFloat",
+        "INPUT",
+        12,
+    ),
+    (
+        "SOCKET",
+        "Socket_9",
+        "Device_ThicknessScale",
+        "NodeSocketFloat",
+        "INPUT",
+        12,
+    ),
+    ("SOCKET", "Socket_6", "BevelAmount", "NodeSocketFloat", "INPUT", 12),
+    ("SOCKET", "Socket_7", "BevelSegments", "NodeSocketInt", "INPUT", 12),
+    ("SOCKET", "Socket_8", "BevelShape", "NodeSocketFloat", "INPUT", 12),
+    ("PANEL", 27, "CurveDeform", None, None, None),
+    (
+        "SOCKET",
+        "Socket_19",
+        "X/Y Vertices",
+        "NodeSocketInt",
+        "INPUT",
+        27,
+    ),
+    (
+        "SOCKET",
+        "Socket_26",
+        "CurveDeform/On/Off",
+        "NodeSocketBool",
+        "INPUT",
+        27,
+    ),
+    (
+        "SOCKET",
+        "Socket_24",
+        "CurveDeform",
+        "NodeSocketObject",
+        "INPUT",
+        27,
+    ),
+    ("SOCKET", "Socket_28", "Axis", "NodeSocketVector", "INPUT", 27),
+)
+_V01C_INTERFACE_SIGNATURE = (
+    ("SOCKET", "Socket_1", "Geometry", "NodeSocketGeometry", "OUTPUT", None),
+    ("SOCKET", "Socket_0", "Geometry", "NodeSocketGeometry", "INPUT", None),
+    ("SOCKET", "Socket_14", "CIDScreenBevel", "NodeSocketMaterial", "INPUT", None),
+    ("SOCKET", "Socket_15", "CIDBody", "NodeSocketMaterial", "INPUT", None),
+    ("SOCKET", "Socket_16", "CIDScreen", "NodeSocketMaterial", "INPUT", None),
+    ("SOCKET", "Socket_17", "Body_On/Off", "NodeSocketBool", "INPUT", None),
+    (
+        "SOCKET",
+        "Socket_18",
+        "ScreenBevel_On/Off",
+        "NodeSocketBool",
+        "INPUT",
+        None,
+    ),
+    ("PANEL", 12, "Unit_mm", None, None, None),
+    ("SOCKET", "Socket_2", "Width", "NodeSocketFloat", "INPUT", 12),
+    ("SOCKET", "Socket_3", "Height", "NodeSocketFloat", "INPUT", 12),
+    ("SOCKET", "Socket_4", "ScreenBevel", "NodeSocketFloat", "INPUT", 12),
+    (
+        "SOCKET",
+        "Socket_5",
+        "Device_Tickness",
+        "NodeSocketFloat",
+        "INPUT",
+        12,
+    ),
+    (
+        "SOCKET",
+        "Socket_9",
+        "Device_ThicknessScale",
+        "NodeSocketFloat",
+        "INPUT",
+        12,
+    ),
+    ("SOCKET", "Socket_6", "BevelAmount", "NodeSocketFloat", "INPUT", 12),
+    ("SOCKET", "Socket_7", "BevelSegments", "NodeSocketInt", "INPUT", 12),
+    ("SOCKET", "Socket_8", "BevelShape", "NodeSocketFloat", "INPUT", 12),
+)
+_V01D_INPUT_SOCKET_IDS = (
+    SCREEN_BEVEL_MATERIAL_SOCKET_ID,
+    BODY_MATERIAL_SOCKET_ID,
+    MATERIAL_SOCKET_ID,
+    BODY_ENABLED_SOCKET_ID,
+    SCREEN_BEVEL_ENABLED_SOCKET_ID,
+    WIDTH_SOCKET_ID,
+    HEIGHT_SOCKET_ID,
+    SCREEN_BEVEL_SOCKET_ID,
+    DEVICE_THICKNESS_SOCKET_ID,
+    THICKNESS_SCALE_SOCKET_ID,
+    BEVEL_AMOUNT_SOCKET_ID,
+    BEVEL_SEGMENTS_SOCKET_ID,
+    BEVEL_SHAPE_SOCKET_ID,
+    CURVE_VERTICES_SOCKET_ID,
+    CURVE_ENABLED_SOCKET_ID,
+    CURVE_OBJECT_SOCKET_ID,
+    CURVE_AXIS_SOCKET_ID,
+)
+_V01C_INPUT_SOCKET_IDS = (
+    SCREEN_BEVEL_MATERIAL_SOCKET_ID,
+    BODY_MATERIAL_SOCKET_ID,
+    MATERIAL_SOCKET_ID,
+    BODY_ENABLED_SOCKET_ID,
+    SCREEN_BEVEL_ENABLED_SOCKET_ID,
+    WIDTH_SOCKET_ID,
+    HEIGHT_SOCKET_ID,
+    SCREEN_BEVEL_SOCKET_ID,
+    DEVICE_THICKNESS_SOCKET_ID,
+    THICKNESS_SCALE_SOCKET_ID,
+    BEVEL_AMOUNT_SOCKET_ID,
+    BEVEL_SEGMENTS_SOCKET_ID,
+    BEVEL_SHAPE_SOCKET_ID,
+)
+_LEGACY_SHARED_PARAMETER_FIELDS = (
+    ("width_mm", WIDTH_SOCKET_ID),
+    ("height_mm", HEIGHT_SOCKET_ID),
+    ("body_enabled", BODY_ENABLED_SOCKET_ID),
+    ("screen_bevel_enabled", SCREEN_BEVEL_ENABLED_SOCKET_ID),
+    ("screen_bevel_mm", SCREEN_BEVEL_SOCKET_ID),
+    ("device_thickness_mm", DEVICE_THICKNESS_SOCKET_ID),
+    ("thickness_scale", THICKNESS_SCALE_SOCKET_ID),
+    ("bevel_amount_mm", BEVEL_AMOUNT_SOCKET_ID),
+    ("bevel_segments", BEVEL_SEGMENTS_SOCKET_ID),
+    ("bevel_shape", BEVEL_SHAPE_SOCKET_ID),
+)
 
 
 class ScreenSyncError(RuntimeError):
+    pass
+
+
+class ScreenPlacementError(ScreenSyncError):
     pass
 
 
@@ -50,6 +217,113 @@ class OwnedDatablocks:
     ownership_id: str
     material: bpy.types.Material
     image: bpy.types.Image | None
+
+
+@dataclass(frozen=True)
+class _LegacyMigrationSnapshot:
+    screen: bpy.types.Object
+    modifier: bpy.types.NodesModifier
+    node_group: bpy.types.NodeTree
+    input_values: tuple[tuple[str, object], ...]
+    object_name: str
+    mesh: bpy.types.Mesh
+    material: bpy.types.Material
+    material_name: str
+    image: bpy.types.Image | None
+    image_name: str | None
+    metadata: dict[str, object]
+    material_slots: tuple[bpy.types.Material | None, ...]
+    collections: tuple[bpy.types.Collection, ...]
+    hide_viewport: bool
+    hide_render: bool
+
+
+def _interface_signature(node_group) -> tuple[tuple[object, ...], ...]:
+    signature = []
+    for item in node_group.interface.items_tree:
+        parent = getattr(item, "parent", None)
+        parent_identifier = (
+            getattr(parent, "identifier", None)
+            if getattr(parent, "item_type", None) == "PANEL"
+            else None
+        )
+        if parent_identifier == 0:
+            parent_identifier = None
+        signature.append(
+            (
+                item.item_type,
+                item.identifier,
+                item.name,
+                getattr(item, "socket_type", None),
+                getattr(item, "in_out", None),
+                parent_identifier,
+            )
+        )
+    return tuple(signature)
+
+
+def _modifier_matches_contract(
+    modifier,
+    interface_signature,
+    input_socket_ids,
+) -> bool:
+    if (
+        modifier is None
+        or modifier.type != "NODES"
+        or modifier.node_group is None
+    ):
+        return False
+    try:
+        if _interface_signature(modifier.node_group) != interface_signature:
+            return False
+        for socket_id in input_socket_ids:
+            _modifier_input(modifier, socket_id)
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
+    return True
+
+
+def _generated_modifier_contract_version(screen) -> str | None:
+    try:
+        modifier = screen.modifiers.get(GEOMETRY_MODIFIER_NAME)
+    except (AttributeError, ReferenceError):
+        return None
+    if _modifier_matches_contract(
+        modifier,
+        _V01D_INTERFACE_SIGNATURE,
+        _V01D_INPUT_SOCKET_IDS,
+    ):
+        return "v01d"
+    if _modifier_matches_contract(
+        modifier,
+        _V01C_INTERFACE_SIGNATURE,
+        _V01C_INPUT_SOCKET_IDS,
+    ):
+        return "v01c"
+    return None
+
+
+def is_generated_device_compatible(screen) -> bool:
+    try:
+        return (
+            screen is not None
+            and screen.type == "MESH"
+            and screen.get(_GENERATED_BY_KEY) == _GENERATED_BY_VALUE
+            and _generated_modifier_contract_version(screen) == "v01d"
+        )
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
+
+
+def _require_v01d_modifier_contract(modifier) -> None:
+    if not _modifier_matches_contract(
+        modifier,
+        _V01D_INTERFACE_SIGNATURE,
+        _V01D_INPUT_SOCKET_IDS,
+    ):
+        raise ScreenSyncError(
+            f"{GEOMETRY_GROUP_NAME} v01d socket contract"
+        )
 
 
 def validate_source_contract() -> SourceContract:
@@ -74,10 +348,6 @@ def validate_source_contract() -> SourceContract:
     if modifier.node_group is None or modifier.node_group is not source_node_group:
         raise ScreenSyncError(GEOMETRY_GROUP_NAME)
 
-    _modifier_input(modifier, WIDTH_SOCKET_ID)
-    _modifier_input(modifier, HEIGHT_SOCKET_ID)
-    _modifier_input(modifier, MATERIAL_SOCKET_ID)
-
     source_material = _preferred_exact_datablock(
         bpy.data.materials,
         SOURCE_MATERIAL_NAME,
@@ -94,6 +364,8 @@ def validate_source_contract() -> SourceContract:
         raise ScreenSyncError(IMAGE_NODE_NAME)
     if image_node.bl_idname != "ShaderNodeTexImage":
         raise ScreenSyncError(f"{IMAGE_NODE_NAME} ShaderNodeTexImage")
+
+    _require_v01d_modifier_contract(modifier)
 
     return SourceContract(
         source_object=source_object,
@@ -125,6 +397,296 @@ def _preferred_exact_datablock(datablocks, canonical_name):
     return exact_matches[0] if exact_matches else None
 
 
+def _snapshot_input_value(value):
+    if isinstance(value, bpy.types.ID):
+        return value
+    if hasattr(value, "__len__") and not isinstance(value, (str, bytes)):
+        try:
+            return tuple(value)
+        except TypeError:
+            pass
+    return value
+
+
+def _input_values_match(actual, expected) -> bool:
+    if isinstance(expected, bpy.types.ID):
+        return actual is expected
+    if isinstance(expected, tuple):
+        try:
+            return tuple(actual) == expected
+        except TypeError:
+            return False
+    return actual == expected
+
+
+def _capture_legacy_migration_snapshot(
+    screen,
+    owned_datablocks: OwnedDatablocks,
+) -> _LegacyMigrationSnapshot:
+    modifier = screen.modifiers.get(GEOMETRY_MODIFIER_NAME)
+    input_values = tuple(
+        (
+            socket_id,
+            _snapshot_input_value(_modifier_input(modifier, socket_id).value),
+        )
+        for socket_id in _V01C_INPUT_SOCKET_IDS
+    )
+    image = owned_datablocks.image
+    return _LegacyMigrationSnapshot(
+        screen=screen,
+        modifier=modifier,
+        node_group=modifier.node_group,
+        input_values=input_values,
+        object_name=screen.name,
+        mesh=screen.data,
+        material=owned_datablocks.material,
+        material_name=owned_datablocks.material.name,
+        image=image,
+        image_name=image.name if image is not None else None,
+        metadata=_metadata(screen),
+        material_slots=tuple(
+            material_slot.material
+            for material_slot in screen.material_slots
+        ),
+        collections=tuple(screen.users_collection),
+        hide_viewport=screen.hide_viewport,
+        hide_render=screen.hide_render,
+    )
+
+
+def _legacy_parameters(
+    snapshot: _LegacyMigrationSnapshot,
+) -> DeviceParameters:
+    input_values = dict(snapshot.input_values)
+    return DeviceParameters(
+        **{
+            field_name: input_values[socket_id]
+            for field_name, socket_id in _LEGACY_SHARED_PARAMETER_FIELDS
+        }
+    )
+
+
+def _restore_collection_membership(
+    screen,
+    expected_collections: tuple[bpy.types.Collection, ...],
+) -> None:
+    for collection in tuple(screen.users_collection):
+        if not any(collection is expected for expected in expected_collections):
+            collection.objects.unlink(screen)
+    for collection in expected_collections:
+        if not any(candidate is screen for candidate in collection.objects):
+            collection.objects.link(screen)
+
+
+def _legacy_snapshot_matches(snapshot: _LegacyMigrationSnapshot) -> bool:
+    screen = snapshot.screen
+    try:
+        if (
+            screen.name != snapshot.object_name
+            or screen.data is not snapshot.mesh
+            or screen.modifiers.get(
+                GEOMETRY_MODIFIER_NAME
+            ).as_pointer() != snapshot.modifier.as_pointer()
+            or snapshot.modifier.node_group is not snapshot.node_group
+            or snapshot.material.name != snapshot.material_name
+            or tuple(
+                material_slot.material for material_slot in screen.material_slots
+            )
+            != snapshot.material_slots
+            or tuple(screen.users_collection) != snapshot.collections
+            or screen.hide_viewport != snapshot.hide_viewport
+            or screen.hide_render != snapshot.hide_render
+            or _metadata(screen) != snapshot.metadata
+            or _image_node(snapshot.material).image is not snapshot.image
+        ):
+            return False
+        if (
+            snapshot.image is not None
+            and snapshot.image.name != snapshot.image_name
+        ):
+            return False
+        for socket_id, expected_value in snapshot.input_values:
+            actual_value = _modifier_input(
+                snapshot.modifier,
+                socket_id,
+            ).value
+            if not _input_values_match(actual_value, expected_value):
+                return False
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
+    return True
+
+
+def _restore_legacy_migration(
+    snapshot: _LegacyMigrationSnapshot,
+    original_error,
+) -> None:
+    rollback_errors = []
+    try:
+        snapshot.modifier.node_group = snapshot.node_group
+    except Exception as error:
+        rollback_errors.append(error)
+    for socket_id, value in snapshot.input_values:
+        try:
+            _modifier_input(snapshot.modifier, socket_id).value = value
+        except Exception as error:
+            rollback_errors.append(error)
+    for material_slot, material in zip(
+        snapshot.screen.material_slots,
+        snapshot.material_slots,
+    ):
+        try:
+            material_slot.material = material
+        except Exception as error:
+            rollback_errors.append(error)
+    for rollback_action in (
+        lambda: setattr(snapshot.screen, "name", snapshot.object_name),
+        lambda: setattr(snapshot.screen, "data", snapshot.mesh),
+        lambda: setattr(snapshot.material, "name", snapshot.material_name),
+        lambda: (
+            setattr(snapshot.image, "name", snapshot.image_name)
+            if snapshot.image is not None and snapshot.image_name is not None
+            else None
+        ),
+        lambda: setattr(
+            _image_node(snapshot.material),
+            "image",
+            snapshot.image,
+        ),
+        lambda: _restore_metadata(snapshot.screen, snapshot.metadata),
+        lambda: _restore_collection_membership(
+            snapshot.screen,
+            snapshot.collections,
+        ),
+        lambda: setattr(
+            snapshot.screen,
+            "hide_viewport",
+            snapshot.hide_viewport,
+        ),
+        lambda: setattr(
+            snapshot.screen,
+            "hide_render",
+            snapshot.hide_render,
+        ),
+    ):
+        try:
+            rollback_action()
+        except Exception as error:
+            rollback_errors.append(error)
+    if rollback_errors or not _legacy_snapshot_matches(snapshot):
+        details = "; ".join(str(error) for error in rollback_errors)
+        raise ScreenSyncError(
+            "Existing Figma device upgrade rollback failed. "
+            "Close the Blender file without saving, reopen it, then delete "
+            f"the incompatible device before resending. {details}"
+        ) from original_error
+
+
+def _unsafe_figma_device_error():
+    return ScreenSyncError(
+        "Existing Figma device is incompatible and cannot be safely upgraded. "
+        "Delete the incompatible Screen Sync device, then resend it from Figma."
+    )
+
+
+def _device_parameters_match(actual, expected) -> bool:
+    float_fields = (
+        "width_mm",
+        "height_mm",
+        "screen_bevel_mm",
+        "device_thickness_mm",
+        "thickness_scale",
+        "bevel_amount_mm",
+        "bevel_shape",
+    )
+    if any(
+        abs(getattr(actual, field_name) - getattr(expected, field_name))
+        > 0.00001
+        for field_name in float_fields
+    ):
+        return False
+    for field_name in (
+        "body_enabled",
+        "screen_bevel_enabled",
+        "bevel_segments",
+        "curve_vertices",
+        "curve_enabled",
+    ):
+        if getattr(actual, field_name) != getattr(expected, field_name):
+            return False
+    return (
+        actual.curve_object is expected.curve_object
+        and tuple(actual.curve_axis) == tuple(expected.curve_axis)
+    )
+
+
+def _write_migration_material_input(modifier, socket_id, material) -> None:
+    _modifier_input(modifier, socket_id).value = material
+
+
+def _begin_legacy_figma_migration(
+    screen,
+    contract: SourceContract,
+    owned_datablocks: OwnedDatablocks,
+) -> _LegacyMigrationSnapshot:
+    from .device_parameters import (
+        apply_device_parameters,
+        read_device_parameters,
+    )
+
+    snapshot = _capture_legacy_migration_snapshot(
+        screen,
+        owned_datablocks,
+    )
+    migrated_parameters = _legacy_parameters(snapshot)
+    input_values = dict(snapshot.input_values)
+    try:
+        snapshot.modifier.node_group = contract.modifier.node_group
+        apply_device_parameters(screen, migrated_parameters)
+        _write_migration_material_input(
+            snapshot.modifier,
+            SCREEN_BEVEL_MATERIAL_SOCKET_ID,
+            input_values[SCREEN_BEVEL_MATERIAL_SOCKET_ID],
+        )
+        _write_migration_material_input(
+            snapshot.modifier,
+            BODY_MATERIAL_SOCKET_ID,
+            input_values[BODY_MATERIAL_SOCKET_ID],
+        )
+        _write_migration_material_input(
+            snapshot.modifier,
+            MATERIAL_SOCKET_ID,
+            snapshot.material,
+        )
+        if not is_generated_device_compatible(screen):
+            raise ScreenSyncError("migrated v01d modifier contract")
+        if not _device_parameters_match(
+            read_device_parameters(screen),
+            migrated_parameters,
+        ):
+            raise ScreenSyncError("migrated v01d parameter values")
+        migrated_owned_datablocks = _resolve_owned_datablocks(screen)
+        if (
+            migrated_owned_datablocks.ownership_id
+            != owned_datablocks.ownership_id
+            or migrated_owned_datablocks.material is not snapshot.material
+            or migrated_owned_datablocks.image is not snapshot.image
+            or screen.data is not snapshot.mesh
+            or screen.modifiers.get(
+                GEOMETRY_MODIFIER_NAME
+            ).as_pointer() != snapshot.modifier.as_pointer()
+            or screen.name != snapshot.object_name
+            or snapshot.material.name != snapshot.material_name
+            or _metadata(screen) != snapshot.metadata
+            or tuple(screen.users_collection) != snapshot.collections
+        ):
+            raise ScreenSyncError("migrated generated-device identity")
+    except Exception as error:
+        _restore_legacy_migration(snapshot, error)
+        raise _unsafe_figma_device_error() from error
+    return snapshot
+
+
 def create_or_update_screen(
     payload: ScreenPayload,
     lock_physical_size: bool = False,
@@ -134,29 +696,48 @@ def create_or_update_screen(
 
     contract = ensure_template_resources()
     _validate_figma_identity(payload.source)
-    width_mm, height_mm = physical_size_mm(payload.width_px, payload.height_px)
     existing_screen = _find_figma_screen(payload.source)
-    owned_datablocks = (
-        _resolve_owned_datablocks(existing_screen)
-        if existing_screen is not None
-        else None
-    )
-
-    if existing_screen is not None and _physical_size_is_locked(
-        existing_screen,
-        lock_physical_size,
-    ):
-        width_mm, height_mm = _dimensions(existing_screen)
-
-    names = build_names(
-        payload.source.frame_name,
-        payload.width_px,
-        payload.height_px,
-        width_mm,
-        height_mm,
-    )
-    image = _persist_payload_image(payload, names.image_name)
+    owned_datablocks = None
+    migration_snapshot = None
+    image = None
     try:
+        if existing_screen is not None:
+            contract_version = _generated_modifier_contract_version(
+                existing_screen
+            )
+            if contract_version is None:
+                raise _unsafe_figma_device_error()
+            try:
+                owned_datablocks = _resolve_owned_datablocks(existing_screen)
+            except Exception as error:
+                if contract_version == "v01c":
+                    raise _unsafe_figma_device_error() from error
+                raise
+            if contract_version == "v01c":
+                migration_snapshot = _begin_legacy_figma_migration(
+                    existing_screen,
+                    contract,
+                    owned_datablocks,
+                )
+
+        width_mm, height_mm = physical_size_mm(
+            payload.width_px,
+            payload.height_px,
+        )
+        if existing_screen is not None and _physical_size_is_locked(
+            existing_screen,
+            lock_physical_size,
+        ):
+            width_mm, height_mm = _dimensions(existing_screen)
+
+        names = build_names(
+            payload.source.frame_name,
+            payload.width_px,
+            payload.height_px,
+            width_mm,
+            height_mm,
+        )
+        image = _persist_payload_image(payload, names.image_name)
         if existing_screen is None:
             parameters = replace(
                 read_device_parameters(contract.source_object),
@@ -171,7 +752,7 @@ def create_or_update_screen(
                 export_scale=payload.export_scale,
                 lock_physical_size=lock_physical_size,
             )
-        return _update_screen(
+        updated_screen = _update_screen(
             existing_screen,
             payload.source,
             payload.width_px,
@@ -184,8 +765,11 @@ def create_or_update_screen(
             lock_physical_size,
             owned_datablocks,
         )
-    except Exception:
+        return updated_screen
+    except Exception as error:
         _remove_image(image)
+        if migration_snapshot is not None:
+            _restore_legacy_migration(migration_snapshot, error)
         raise
 
 
@@ -195,14 +779,14 @@ def import_local_image(filepath: str) -> bpy.types.Object:
 
     contract = ensure_template_resources()
     image, width_px, height_px = _load_local_image(filepath)
-    width_mm, height_mm = physical_size_mm(width_px, height_px)
-    source = ScreenSource(kind="local", frame_name=Path(filepath).stem)
-    parameters = replace(
-        read_device_parameters(contract.source_object),
-        width_mm=width_mm,
-        height_mm=height_mm,
-    )
     try:
+        width_mm, height_mm = physical_size_mm(width_px, height_px)
+        source = ScreenSource(kind="local", frame_name=Path(filepath).stem)
+        parameters = replace(
+            read_device_parameters(contract.source_object),
+            width_mm=width_mm,
+            height_mm=height_mm,
+        )
         image.pack()
         return create_device(
             parameters,
@@ -253,7 +837,13 @@ def create_device(
         generated_object = contract.source_object.copy()
         generated_mesh = _copy_device_mesh(contract.source_object)
         generated_object.data = generated_mesh
-        _link_device_to_active_scene(generated_object)
+        try:
+            _link_device_to_active_scene(generated_object)
+        except Exception as error:
+            raise ScreenPlacementError(
+                "Could not place the generated device in the active scene "
+                f"collection: {error}"
+            ) from error
 
         generated_material = contract.source_material.copy()
         ownership_id = uuid.uuid4().hex
@@ -290,10 +880,28 @@ def create_device(
         make_generated_screen_visible(generated_object, bpy.context.scene)
         return generated_object
     except Exception:
+        cleanup_images = [image] if image is not None else []
+        try:
+            assigned_image = _image_node(generated_material).image
+            ownership_id = generated_object.get(_OWNERSHIP_KEY)
+            if (
+                assigned_image is not None
+                and assigned_image.get(_GENERATED_BY_KEY)
+                == _GENERATED_BY_VALUE
+                and assigned_image.get(_OWNERSHIP_KEY) == ownership_id
+                and not any(
+                    candidate is assigned_image
+                    for candidate in cleanup_images
+                )
+            ):
+                cleanup_images.append(assigned_image)
+        except Exception:
+            pass
         _remove_object(generated_object)
         _remove_mesh(generated_mesh)
         _remove_material(generated_material)
-        _remove_image(image)
+        for cleanup_image in cleanup_images:
+            _remove_image(cleanup_image)
         raise
 
 
@@ -572,12 +1180,42 @@ def _copy_device_mesh(source_object):
     return source_object.data.copy()
 
 
-def _link_device_to_active_scene(screen) -> None:
+def _collection_contains(root_collection, target_collection) -> bool:
+    if root_collection is target_collection:
+        return True
+    return any(
+        _collection_contains(child_collection, target_collection)
+        for child_collection in root_collection.children
+    )
+
+
+def _active_output_collection():
+    scene_collection = bpy.context.scene.collection
     active_collection = bpy.context.collection
     resource_collection = bpy.data.collections.get(RESOURCE_COLLECTION_NAME)
-    if active_collection is None or active_collection is resource_collection:
-        active_collection = bpy.context.scene.collection
+    if (
+        active_collection is None
+        or not _collection_contains(scene_collection, active_collection)
+        or (
+            resource_collection is not None
+            and _collection_contains(resource_collection, active_collection)
+        )
+    ):
+        return scene_collection
+    return active_collection
+
+
+def _link_device_to_active_scene(screen) -> None:
+    if screen.users_collection:
+        raise ScreenPlacementError(
+            "Generated device already belongs to a collection"
+        )
+    active_collection = _active_output_collection()
     active_collection.objects.link(screen)
+    if tuple(screen.users_collection) != (active_collection,):
+        raise ScreenPlacementError(
+            "Generated device collection membership is not unique"
+        )
 
 
 def _image_node(material):

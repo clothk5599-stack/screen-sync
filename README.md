@@ -84,6 +84,21 @@ when their exact local source is incompatible. It keeps the prior source as a
 backup, so users can continue from an existing `.blend` without rebuilding a
 device by hand.
 
+If the bundled library is missing, reinstall the Blender add-on instead of
+using Restore. Restore repairs an incompatible source already stored in the
+current `.blend`; reinstalling restores files that should ship inside the
+add-on.
+
+After the v01d source is restored,
+v0.1 Figma-linked devices are upgraded transactionally the next time their
+matching Figma frame is sent. The upgrade keeps the generated object, mesh,
+owned screen material, ownership metadata, physical size lock, and shared v01c
+settings, then applies v01d defaults to the new Curve Deform controls. Old
+generated devices are not live-editable until that upgrade succeeds. If the
+add-on cannot prove that an old device is safe to upgrade,
+delete the incompatible generated device and resend it from Figma; the failed
+attempt leaves the existing device unchanged.
+
 ### Figma development plugin
 
 1. Unzip `figma-screen-sync-figma-development-source-0.2.0.zip` into a
@@ -267,7 +282,7 @@ cleanup before the new file loads.
 Final archive SHA-256 values:
 
 ```text
-f2058559492986cb1c91f5d40315d27b1fe1a5a986bf6d57fc1cb138da76a077  figma-screen-sync-blender-0.2.0.zip
+c784f4d91f6fe104cbd2b7277ff0cd4da575f01e915b3d4964e338af6a46a2df  figma-screen-sync-blender-0.2.0.zip
 ce4dcd9ec5ec9549ffd1fc6d6bd469f8837a0c71294a8f2360430336a7be0b42  figma-screen-sync-figma-development-source-0.2.0.zip
 ```
 

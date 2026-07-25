@@ -88,19 +88,60 @@ def read_device_parameters(screen) -> DeviceParameters:
 def apply_device_parameters(screen, parameters: DeviceParameters) -> None:
     _validate_device_parameters(parameters)
     modifier = _device_modifier(screen)
-    inputs = {
-        field_name: (
+    inputs = [
+        (
+            field_name,
             _modifier_input(modifier, socket_id, friendly_name),
             friendly_name,
         )
         for field_name, socket_id, friendly_name in _SOCKET_FIELDS
-    }
-    for input_socket, friendly_name in inputs.values():
-        _read_modifier_value(input_socket, friendly_name)
-    for field_name, (input_socket, friendly_name) in inputs.items():
+    ]
+    snapshots = [
+        (
+            field_name,
+            input_socket,
+            friendly_name,
+            _snapshot_modifier_value(
+                field_name,
+                _read_modifier_value(input_socket, friendly_name),
+            ),
+        )
+        for field_name, input_socket, friendly_name in inputs
+    ]
+    for field_name, input_socket, friendly_name, _previous_value in snapshots:
         try:
-            input_socket.value = getattr(parameters, field_name)
+            _write_modifier_value(
+                input_socket,
+                getattr(parameters, field_name),
+                friendly_name,
+            )
         except Exception as error:
+            rollback_errors = []
+            for (
+                _snapshot_field_name,
+                snapshot_socket,
+                snapshot_friendly_name,
+                previous_value,
+            ) in reversed(snapshots):
+                try:
+                    snapshot_socket.value = previous_value
+                except Exception as rollback_error:
+                    rollback_errors.append(
+                        (snapshot_friendly_name, rollback_error)
+                    )
+            if rollback_errors:
+                rollback_details = ", ".join(
+                    f"{name}: {rollback_error}"
+                    for name, rollback_error in rollback_errors
+                )
+                raise _screen_sync_error(
+                    f"{friendly_name} could not be written and device "
+                    f"parameters could not be restored ({rollback_details})"
+                ) from error
+            from .screen_service import ScreenSyncError
+
+            if isinstance(error, ScreenSyncError):
+                raise
             raise _screen_sync_error(
                 f"{friendly_name} could not be written"
             ) from error
@@ -141,4 +182,22 @@ def _read_modifier_value(input_socket, friendly_name):
     except Exception as error:
         raise _screen_sync_error(
             f"{friendly_name} could not be read"
+        ) from error
+
+
+def _snapshot_modifier_value(field_name, value):
+    if field_name == "curve_axis":
+        try:
+            return tuple(value)
+        except Exception as error:
+            raise _screen_sync_error("Curve Axis could not be read") from error
+    return value
+
+
+def _write_modifier_value(input_socket, value, friendly_name):
+    try:
+        input_socket.value = value
+    except Exception as error:
+        raise _screen_sync_error(
+            f"{friendly_name} could not be written"
         ) from error

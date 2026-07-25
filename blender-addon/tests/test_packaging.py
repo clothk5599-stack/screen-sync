@@ -108,6 +108,18 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("backups", readme)
         self.assertIn("Bundled template version: `1.1.0`", readme)
         self.assertIn("do not need `ScreenTool_v01d.blend`", readme)
+        self.assertIn(
+            "If the bundled library is missing, reinstall the Blender add-on",
+            readme,
+        )
+        self.assertIn(
+            "v0.1 Figma-linked devices are upgraded transactionally",
+            readme,
+        )
+        self.assertIn(
+            "delete the incompatible generated device and resend it from Figma",
+            readme,
+        )
 
     def test_readme_documents_direct_device_release_workflow(self):
         readme = README.read_text(encoding="utf-8")

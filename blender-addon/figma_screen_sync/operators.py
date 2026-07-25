@@ -16,16 +16,15 @@ from . import (
 from .constants import (
     GEOMETRY_MODIFIER_NAME,
     HEIGHT_SOCKET_ID,
-    RESOURCE_COLLECTION_NAME,
     SOURCE_OBJECT_NAME,
     WIDTH_SOCKET_ID,
 )
 from .device_properties import parameters_from_context
 from .screen_service import (
+    ScreenPlacementError,
     ScreenSyncError,
     import_local_image,
     make_generated_screen_visible,
-    rollback_generated_device,
     spawn_device,
     validate_source_contract,
 )
@@ -71,8 +70,14 @@ def _spawn_error_message(stage: str, error: Exception) -> str:
             "Check Bevel Shape; it must be between 0.0 and 1.0.",
         ),
     )
-    if stage == "placement":
+    if isinstance(error, ScreenPlacementError):
         guidance = "Check that the active scene collection is editable, then try again."
+    elif (
+        "Reinstall the Screen Sync add-on" in detail
+        or "Reinstall Figma Screen Sync" in detail
+        or "resource library is unavailable" in detail
+    ):
+        guidance = "Reinstall the Screen Sync add-on, then try again."
     elif stage == "parameters":
         guidance = "Check the named device parameters, then try again."
     else:
@@ -88,13 +93,10 @@ def _spawn_error_message(stage: str, error: Exception) -> str:
 
 
 def place_generated_screen_in_active_scene(screen, scene) -> None:
-    active_collection = scene.collection
-    if active_collection.objects.get(screen.name) is not screen:
-        active_collection.objects.link(screen)
-
-    resource_collection = bpy.data.collections.get(RESOURCE_COLLECTION_NAME)
-    if resource_collection is not None and screen.name in resource_collection.objects:
-        resource_collection.objects.unlink(screen)
+    if not screen.users_collection:
+        raise ScreenPlacementError(
+            "Generated device is not linked to an active scene collection"
+        )
     make_generated_screen_visible(screen, scene)
 
 
@@ -201,7 +203,6 @@ class SCREEN_SYNC_OT_spawn_device(bpy.types.Operator):
         return context is not None and getattr(context, "scene", None) is not None
 
     def execute(self, context):
-        screen = None
         stage = "template"
         try:
             ensure_template_resources()
@@ -209,14 +210,7 @@ class SCREEN_SYNC_OT_spawn_device(bpy.types.Operator):
             parameters = parameters_from_context(context)
             stage = "creation"
             screen = spawn_device(parameters)
-            stage = "placement"
-            place_generated_screen_in_active_scene(screen, context.scene)
         except Exception as error:
-            if screen is not None:
-                try:
-                    rollback_generated_device(screen)
-                except Exception:
-                    pass
             message = _spawn_error_message(stage, error)
             context.scene.screen_sync_last_message = message
             self.report({"ERROR"}, message)
@@ -262,7 +256,6 @@ class SCREEN_SYNC_OT_import_image(bpy.types.Operator, ImportHelper):
         try:
             ensure_template_resources()
             screen = import_local_image(filepath)
-            place_generated_screen_in_active_scene(screen, context.scene)
             width_mm, height_mm = _screen_dimensions(screen)
         except Exception as error:
             message = f"Image import failed: {_sanitize_error(error)}"

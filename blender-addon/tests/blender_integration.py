@@ -2665,6 +2665,402 @@ def _assert_v01d_source_contract(contract, scene=None):
             raise AssertionError(f"Explicit UI label: {socket_id}")
 
 
+def _v01c_fixture_path():
+    fixture_value = os.environ.get("SCREEN_SYNC_V01C_FIXTURE")
+    if not fixture_value:
+        raise AssertionError("SCREEN_SYNC_V01C_FIXTURE is required")
+    fixture_path = Path(fixture_value)
+    if not fixture_path.is_file():
+        raise AssertionError(f"v01c fixture does not exist: {fixture_path}")
+    return fixture_path
+
+
+def _assert_v01c_source_requires_restore():
+    import figma_screen_sync.operators as operators
+    from figma_screen_sync.screen_service import (
+        ScreenSyncError,
+        validate_source_contract,
+    )
+
+    fixture_path = _v01c_fixture_path()
+    fixture_mtime_ns = fixture_path.stat().st_mtime_ns
+    bpy.ops.wm.open_mainfile(filepath=str(fixture_path), load_ui=False)
+
+    _assert_raises(
+        validate_source_contract,
+        ScreenSyncError,
+        "v01d socket contract",
+    )
+    if not operators.has_incompatible_exact_template_source():
+        raise AssertionError("v01c source did not make Restore available")
+    if fixture_path.stat().st_mtime_ns != fixture_mtime_ns:
+        raise AssertionError("v01c source validation modified the fixture")
+
+
+def _legacy_v01c_parameters():
+    from figma_screen_sync.device_parameters import DeviceParameters
+
+    return DeviceParameters(
+        width_mm=91.0,
+        height_mm=52.0,
+        body_enabled=False,
+        screen_bevel_enabled=False,
+        screen_bevel_mm=4.25,
+        device_thickness_mm=11.0,
+        thickness_scale=1.3,
+        bevel_amount_mm=0.4,
+        bevel_segments=5,
+        bevel_shape=0.2,
+    )
+
+
+def _create_v01c_generated_figma_device(node_id, frame_name):
+    source = bpy.data.objects["ScreenCreator_Base"]
+    source_material = bpy.data.materials["CID_Screen"]
+    parameters = _legacy_v01c_parameters()
+    generated_object = source.copy()
+    generated_mesh = source.data.copy()
+    generated_object.data = generated_mesh
+    bpy.context.scene.collection.objects.link(generated_object)
+
+    generated_material = source_material.copy()
+    generated_image = bpy.data.images.load(
+        str(IMAGE_FIXTURE),
+        check_existing=False,
+    )
+    generated_image.pack()
+    ownership_id = f"v01c-{node_id.replace(':', '-')}"
+    generated_object.name = f"{frame_name}_Legacy"
+    generated_material.name = f"{frame_name}_Legacy_Screen"
+    generated_image.name = f"{frame_name}_Legacy_Image"
+    generated_material.node_tree.nodes["Image Texture"].image = generated_image
+    for material_slot in generated_object.material_slots:
+        if material_slot.material is source_material:
+            material_slot.material = generated_material
+
+    inputs = generated_object.modifiers["ScreenCreation"].properties.inputs
+    legacy_values = {
+        "Socket_2": parameters.width_mm,
+        "Socket_3": parameters.height_mm,
+        "Socket_17": parameters.body_enabled,
+        "Socket_18": parameters.screen_bevel_enabled,
+        "Socket_4": parameters.screen_bevel_mm,
+        "Socket_5": parameters.device_thickness_mm,
+        "Socket_9": parameters.thickness_scale,
+        "Socket_6": parameters.bevel_amount_mm,
+        "Socket_7": parameters.bevel_segments,
+        "Socket_8": parameters.bevel_shape,
+        "Socket_14": source.modifiers[
+            "ScreenCreation"
+        ].properties.inputs.Socket_14.value,
+        "Socket_15": source.modifiers[
+            "ScreenCreation"
+        ].properties.inputs.Socket_15.value,
+        "Socket_16": generated_material,
+    }
+    for socket_id, value in legacy_values.items():
+        getattr(inputs, socket_id).value = value
+
+    for datablock in (generated_material, generated_image):
+        datablock["screen_sync_generated_by"] = "figma_screen_sync"
+        datablock[OWNERSHIP_KEY] = ownership_id
+    generated_image["screen_sync_generated"] = True
+    metadata = {
+        "screen_sync_generated_by": "figma_screen_sync",
+        OWNERSHIP_KEY: ownership_id,
+        GENERATED_MATERIAL_KEY: generated_material.name,
+        GENERATED_IMAGE_KEY: generated_image.name,
+        "screen_sync_source_kind": "figma",
+        "screen_sync_frame_name": frame_name,
+        "screen_sync_width_px": 320,
+        "screen_sync_height_px": 180,
+        "screen_sync_export_scale": 1.0,
+        "screen_sync_lock_physical_size": True,
+        "screen_sync_file_key": "file-a",
+        "screen_sync_node_id": node_id,
+    }
+    for key, value in metadata.items():
+        generated_object[key] = value
+    generated_object.hide_viewport = False
+    generated_object.hide_render = False
+    return generated_object
+
+
+def _modifier_input_state(modifier):
+    state = []
+    for property_definition in modifier.properties.inputs.bl_rna.properties:
+        socket_id = property_definition.identifier
+        if socket_id in {"rna_type", "name"}:
+            continue
+        value = getattr(
+            getattr(modifier.properties.inputs, socket_id, None),
+            "value",
+            None,
+        )
+        if isinstance(value, bpy.types.ID):
+            value = ("ID", value.as_pointer(), value.name)
+        elif hasattr(value, "__len__") and not isinstance(value, (str, bytes)):
+            try:
+                value = tuple(value)
+            except TypeError:
+                pass
+        state.append((socket_id, value))
+    return tuple(state)
+
+
+def _generated_device_state(screen):
+    material = _material(screen)
+    image = material.node_tree.nodes["Image Texture"].image
+    modifier = screen.modifiers["ScreenCreation"]
+    return {
+        "inventory": _inventory(),
+        "object": screen.as_pointer(),
+        "object_name": screen.name,
+        "mesh": screen.data.as_pointer(),
+        "modifier": modifier.as_pointer(),
+        "node_group": modifier.node_group.as_pointer(),
+        "inputs": _modifier_input_state(modifier),
+        "material": material.as_pointer(),
+        "material_name": material.name,
+        "image": image.as_pointer() if image is not None else None,
+        "image_name": image.name if image is not None else None,
+        "metadata": _test_id_metadata(screen),
+        "collections": tuple(
+            collection.as_pointer() for collection in screen.users_collection
+        ),
+    }
+
+
+def _assert_v01c_generated_device_upgrade():
+    import figma_screen_sync as addon
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.device_parameters import (
+        DeviceParameters,
+        read_device_parameters,
+    )
+    from figma_screen_sync.device_properties import (
+        active_generated_device,
+        parameters_from_context,
+    )
+    from figma_screen_sync.screen_service import (
+        ScreenSyncError,
+        create_or_update_screen,
+        import_local_image,
+    )
+    from figma_screen_sync.template_resources import restore_bundled_template
+
+    fixture_path = _v01c_fixture_path()
+    fixture_mtime_ns = fixture_path.stat().st_mtime_ns
+    bpy.ops.wm.open_mainfile(filepath=str(fixture_path), load_ui=False)
+    legacy_device = _create_v01c_generated_figma_device(
+        "legacy:valid",
+        "Legacy Valid",
+    )
+    unsafe_device = _create_v01c_generated_figma_device(
+        "legacy:unsafe",
+        "Legacy Unsafe",
+    )
+    rollback_device = _create_v01c_generated_figma_device(
+        "legacy:rollback",
+        "Legacy Rollback",
+    )
+    unsafe_group = unsafe_device.modifiers["ScreenCreation"].node_group.copy()
+    unsafe_device.modifiers["ScreenCreation"].node_group = unsafe_group
+    unsafe_socket = next(
+        item
+        for item in unsafe_group.interface.items_tree
+        if item.identifier == "Socket_7"
+    )
+    unsafe_group.interface.remove(unsafe_socket)
+
+    with tempfile.TemporaryDirectory(
+        prefix="screen-sync-v01c-upgrade-"
+    ) as directory:
+        project_path = Path(directory) / "V01cUpgrade.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        restore_bundled_template()
+        canonical_group = bpy.data.node_groups["ScreenCreator"]
+
+        addon.unregister()
+        addon.register()
+        try:
+            scene = bpy.context.scene
+            bpy.ops.object.select_all(action="DESELECT")
+            bpy.context.view_layer.objects.active = None
+            scene.screen_sync_device_width_mm = 77.0
+            scene.screen_sync_device_height_mm = 44.0
+            _select_object_for_device_property_sync(legacy_device)
+
+            if active_generated_device(bpy.context) is not None:
+                raise AssertionError(
+                    "v01c generated device remained live-editable"
+                )
+            expected_next_parameters = replace(
+                DeviceParameters(),
+                width_mm=77.0,
+                height_mm=44.0,
+            )
+            _assert_device_parameters_equal(
+                parameters_from_context(bpy.context),
+                expected_next_parameters,
+                "v01c selection poisoned next-device defaults",
+            )
+
+            local_screen = import_local_image(str(IMAGE_FIXTURE))
+            if (
+                local_screen.modifiers["ScreenCreation"].node_group
+                is not canonical_group
+            ):
+                raise AssertionError(
+                    "v01c device selection poisoned local import"
+                )
+            read_device_parameters(local_screen)
+
+            _select_object_for_device_property_sync(legacy_device)
+            original_object = legacy_device.as_pointer()
+            original_mesh = legacy_device.data.as_pointer()
+            original_modifier = legacy_device.modifiers[
+                "ScreenCreation"
+            ].as_pointer()
+            original_material = _material(legacy_device).as_pointer()
+            original_ownership = legacy_device[OWNERSHIP_KEY]
+            original_collections = tuple(
+                collection.as_pointer()
+                for collection in legacy_device.users_collection
+            )
+            updated_device = create_or_update_screen(
+                _payload(
+                    "legacy:valid",
+                    "Legacy Valid Updated",
+                    width_px=640,
+                    height_px=360,
+                ),
+                lock_physical_size=True,
+            )
+            if updated_device is not legacy_device:
+                raise AssertionError("v01c migration replaced the generated object")
+            if (
+                legacy_device.as_pointer(),
+                legacy_device.data.as_pointer(),
+                legacy_device.modifiers["ScreenCreation"].as_pointer(),
+                _material(legacy_device).as_pointer(),
+            ) != (
+                original_object,
+                original_mesh,
+                original_modifier,
+                original_material,
+            ):
+                raise AssertionError(
+                    "v01c migration changed object, mesh, modifier, or material identity"
+                )
+            if (
+                legacy_device.modifiers["ScreenCreation"].node_group
+                is not canonical_group
+            ):
+                raise AssertionError(
+                    "v01c migration did not adopt the canonical v01d group"
+                )
+            if tuple(
+                collection.as_pointer()
+                for collection in legacy_device.users_collection
+            ) != original_collections:
+                raise AssertionError("v01c migration changed collection membership")
+            migrated_parameters = read_device_parameters(legacy_device)
+            _assert_device_parameters_equal(
+                migrated_parameters,
+                _legacy_v01c_parameters(),
+                "v01c migration did not preserve shared controls and v01d defaults",
+            )
+            if legacy_device[OWNERSHIP_KEY] != original_ownership:
+                raise AssertionError("v01c migration changed ownership metadata")
+            if legacy_device["screen_sync_file_key"] != "file-a":
+                raise AssertionError("v01c migration changed Figma file identity")
+            if legacy_device["screen_sync_node_id"] != "legacy:valid":
+                raise AssertionError("v01c migration changed Figma node identity")
+            migrated_image = _image(legacy_device)
+            if (
+                migrated_image.get(OWNERSHIP_KEY) != original_ownership
+                or _material(legacy_device).get(OWNERSHIP_KEY)
+                != original_ownership
+            ):
+                raise AssertionError(
+                    "v01c migration lost owned CID_Screen/image"
+                )
+            if active_generated_device(bpy.context) is not legacy_device:
+                raise AssertionError(
+                    "Migrated v01d device did not become live-editable"
+                )
+
+            rollback_state = _generated_device_state(rollback_device)
+            original_migration_write = (
+                screen_service._write_migration_material_input
+            )
+            migration_failure = {"value": False}
+
+            def fail_after_migration_material_write(
+                modifier,
+                socket_id,
+                material,
+            ):
+                original_migration_write(modifier, socket_id, material)
+                if (
+                    socket_id == "Socket_15"
+                    and not migration_failure["value"]
+                ):
+                    migration_failure["value"] = True
+                    raise RuntimeError(
+                        "controlled v01c migration write failure"
+                    )
+
+            screen_service._write_migration_material_input = (
+                fail_after_migration_material_write
+            )
+            try:
+                _assert_raises(
+                    lambda: create_or_update_screen(
+                        _payload(
+                            "legacy:rollback",
+                            "Legacy Rollback Update",
+                        )
+                    ),
+                    ScreenSyncError,
+                    "Delete the incompatible Screen Sync device, then resend it from Figma.",
+                )
+            finally:
+                screen_service._write_migration_material_input = (
+                    original_migration_write
+                )
+            if not migration_failure["value"]:
+                raise AssertionError(
+                    "v01c migration write failure was not injected"
+                )
+            if _generated_device_state(rollback_device) != rollback_state:
+                raise AssertionError(
+                    "Failed v01c migration left a partial modifier mutation"
+                )
+
+            unsafe_state = _generated_device_state(unsafe_device)
+            _assert_raises(
+                lambda: create_or_update_screen(
+                    _payload("legacy:unsafe", "Unsafe Legacy Update")
+                ),
+                ScreenSyncError,
+                "Delete the incompatible Screen Sync device, then resend it from Figma.",
+            )
+            if _generated_device_state(unsafe_device) != unsafe_state:
+                raise AssertionError(
+                    "Unsafe v01c migration partially mutated the device"
+                )
+        finally:
+            addon.unregister()
+
+    if fixture_path.stat().st_mtime_ns != fixture_mtime_ns:
+        raise AssertionError("v01c upgrade scenarios modified the fixture")
+
+
 def _assert_device_parameters_equal(actual, expected, message):
     float_fields = (
         "width_mm",
@@ -3299,35 +3695,44 @@ class _UnreadableParameterSocket:
 
 
 class _UnwritableParameterSocket:
+    def __init__(self, value):
+        self._value = value
+
     @property
     def value(self):
-        return None
+        return self._value
 
     @value.setter
     def value(self, _value):
         raise RuntimeError("controlled parameter write failure")
 
 
+class _FailOnceParameterSocket:
+    def __init__(self, value, failure_message):
+        self._value = value
+        self._failure_message = failure_message
+        self._failed = False
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, value):
+        if not self._failed:
+            self._failed = True
+            raise RuntimeError(self._failure_message)
+        self._value = value
+
+
 def _parameter_test_screen(socket_overrides=None, missing_socket=None):
-    socket_ids = (
-        "Socket_2",
-        "Socket_3",
-        "Socket_17",
-        "Socket_18",
-        "Socket_4",
-        "Socket_5",
-        "Socket_9",
-        "Socket_6",
-        "Socket_7",
-        "Socket_8",
-        "Socket_19",
-        "Socket_26",
-        "Socket_24",
-        "Socket_28",
-    )
+    from figma_screen_sync.device_parameters import DeviceParameters
+
     sockets = {
-        socket_id: SimpleNamespace(value=None)
-        for socket_id in socket_ids
+        socket_id: SimpleNamespace(value=value)
+        for socket_id, value in _parameter_socket_values(
+            DeviceParameters()
+        ).items()
         if socket_id != missing_socket
     }
     sockets.update(socket_overrides or {})
@@ -3335,6 +3740,201 @@ def _parameter_test_screen(socket_overrides=None, missing_socket=None):
         properties=SimpleNamespace(inputs=SimpleNamespace(**sockets))
     )
     return SimpleNamespace(modifiers={"ScreenCreation": modifier})
+
+
+def _parameter_socket_values(parameters):
+    return {
+        "Socket_2": parameters.width_mm,
+        "Socket_3": parameters.height_mm,
+        "Socket_17": parameters.body_enabled,
+        "Socket_18": parameters.screen_bevel_enabled,
+        "Socket_4": parameters.screen_bevel_mm,
+        "Socket_5": parameters.device_thickness_mm,
+        "Socket_9": parameters.thickness_scale,
+        "Socket_6": parameters.bevel_amount_mm,
+        "Socket_7": parameters.bevel_segments,
+        "Socket_8": parameters.bevel_shape,
+        "Socket_19": parameters.curve_vertices,
+        "Socket_26": parameters.curve_enabled,
+        "Socket_24": parameters.curve_object,
+        "Socket_28": parameters.curve_axis,
+    }
+
+
+def _simple_parameter_screen(parameters, failing_socket):
+    values = _parameter_socket_values(parameters)
+    sockets = {}
+    for socket_id, value in values.items():
+        if socket_id == failing_socket:
+            sockets[socket_id] = _FailOnceParameterSocket(
+                value,
+                f"controlled transactional failure at {socket_id}",
+            )
+        else:
+            sockets[socket_id] = SimpleNamespace(value=value)
+    modifier = SimpleNamespace(
+        properties=SimpleNamespace(inputs=SimpleNamespace(**sockets))
+    )
+    return SimpleNamespace(
+        modifiers={"ScreenCreation": modifier},
+    ), sockets
+
+
+def _simple_socket_state(sockets):
+    state = {}
+    for socket_id, socket in sockets.items():
+        value = socket.value
+        if socket_id == "Socket_28":
+            value = tuple(value)
+        state[socket_id] = value
+    return state
+
+
+def _assert_device_parameter_writes_are_transactional():
+    from figma_screen_sync.device_parameters import (
+        DeviceParameters,
+        apply_device_parameters,
+    )
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    original_curve = object()
+    replacement_curve = object()
+    original_parameters = DeviceParameters(
+        width_mm=71.0,
+        height_mm=43.0,
+        body_enabled=True,
+        screen_bevel_enabled=False,
+        screen_bevel_mm=2.0,
+        device_thickness_mm=8.0,
+        thickness_scale=0.8,
+        bevel_amount_mm=0.15,
+        bevel_segments=3,
+        bevel_shape=0.65,
+        curve_vertices=6,
+        curve_enabled=False,
+        curve_object=original_curve,
+        curve_axis=(1.0, 0.0, 0.0),
+    )
+    replacement_parameters = DeviceParameters(
+        width_mm=130.0,
+        height_mm=78.0,
+        body_enabled=False,
+        screen_bevel_enabled=True,
+        screen_bevel_mm=5.0,
+        device_thickness_mm=14.0,
+        thickness_scale=1.5,
+        bevel_amount_mm=0.9,
+        bevel_segments=9,
+        bevel_shape=0.25,
+        curve_vertices=18,
+        curve_enabled=True,
+        curve_object=replacement_curve,
+        curve_axis=(0.0, 1.0, 0.0),
+    )
+    failure_cases = (
+        ("Socket_5", "Device Thickness"),
+        ("Socket_24", "Curve Object"),
+        ("Socket_28", "Curve Axis"),
+    )
+    for failing_socket, friendly_name in failure_cases:
+        screen, sockets = _simple_parameter_screen(
+            original_parameters,
+            failing_socket,
+        )
+        state_before = _simple_socket_state(sockets)
+        _assert_raises(
+            lambda screen=screen: apply_device_parameters(
+                screen,
+                replacement_parameters,
+            ),
+            ScreenSyncError,
+            friendly_name,
+        )
+        if _simple_socket_state(sockets) != state_before:
+            raise AssertionError(
+                f"{friendly_name} failure did not restore all curated inputs"
+            )
+
+
+def _assert_selected_device_mid_write_failure_is_atomic():
+    import figma_screen_sync as addon
+    import figma_screen_sync.device_parameters as device_parameters
+    from figma_screen_sync.device_parameters import (
+        DeviceParameters,
+        read_device_parameters,
+    )
+    from figma_screen_sync.screen_service import spawn_device
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    addon.unregister()
+    addon.register()
+    try:
+        scene = bpy.context.scene
+        original_curve_data = bpy.data.curves.new(
+            "Transactional Original Curve",
+            "CURVE",
+        )
+        original_curve = bpy.data.objects.new(
+            "Transactional Original Curve",
+            original_curve_data,
+        )
+        replacement_curve_data = bpy.data.curves.new(
+            "Transactional Replacement Curve",
+            "CURVE",
+        )
+        replacement_curve = bpy.data.objects.new(
+            "Transactional Replacement Curve",
+            replacement_curve_data,
+        )
+        scene.collection.objects.link(original_curve)
+        scene.collection.objects.link(replacement_curve)
+        original_parameters = replace(
+            DeviceParameters(),
+            width_mm=88.0,
+            height_mm=49.0,
+            curve_object=original_curve,
+        )
+        screen = spawn_device(original_parameters)
+        _select_object_for_device_property_sync(screen)
+        original_write = device_parameters._write_modifier_value
+        injected = {"value": False}
+
+        def fail_after_curve_object_write(input_socket, value, friendly_name):
+            original_write(input_socket, value, friendly_name)
+            if friendly_name == "Curve Object" and not injected["value"]:
+                injected["value"] = True
+                raise RuntimeError(
+                    "controlled selected-device mid-write failure"
+                )
+
+        device_parameters._write_modifier_value = fail_after_curve_object_write
+        try:
+            scene.screen_sync_device_curve_object = replacement_curve
+        finally:
+            device_parameters._write_modifier_value = original_write
+        if not injected["value"]:
+            raise AssertionError("Selected-device write failure was not injected")
+        _assert_device_parameters_equal(
+            read_device_parameters(screen),
+            original_parameters,
+            "Selected-device mid-write failure changed modifier inputs",
+        )
+        if scene.screen_sync_device_curve_object is not original_curve:
+            raise AssertionError(
+                "Selected-device mid-write failure left the public pointer changed"
+            )
+        expected_message = (
+            "Device parameter update failed: Curve Object could not be "
+            "written. Reselect a valid Screen Sync device or restore the "
+            "bundled template."
+        )
+        if scene.screen_sync_last_message != expected_message:
+            raise AssertionError(
+                "Selected-device mid-write failure omitted actionable UI status: "
+                f"{scene.screen_sync_last_message!r}"
+            )
+    finally:
+        addon.unregister()
 
 
 def _assert_friendly_parameter_error(
@@ -3417,7 +4017,13 @@ def _assert_device_parameter_socket_errors_are_friendly():
         _assert_friendly_parameter_error(
             lambda socket_id=socket_id: apply_device_parameters(
                 _parameter_test_screen(
-                    {socket_id: _UnwritableParameterSocket()}
+                    {
+                        socket_id: _UnwritableParameterSocket(
+                            _parameter_socket_values(
+                                DeviceParameters()
+                            )[socket_id]
+                        )
+                    }
                 ),
                 DeviceParameters(),
             ),
@@ -3735,7 +4341,9 @@ def _curated_panel_draw_sequence(layout):
 
 
 def _assert_spawn_placement_rollback(operators):
+    import figma_screen_sync.screen_service as screen_service
     from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
+    from figma_screen_sync.screen_service import ScreenPlacementError
 
     inventory_before = _inventory()
     canonical_resources = {
@@ -3746,9 +4354,10 @@ def _assert_spawn_placement_rollback(operators):
         "collection": bpy.data.collections[RESOURCE_COLLECTION_NAME],
     }
     captured = {}
-    original_placement = operators.place_generated_screen_in_active_scene
+    original_visibility = screen_service.make_generated_screen_visible
 
-    def fail_active_scene_placement(screen, _scene):
+    def fail_active_scene_placement(screen, scene):
+        original_visibility(screen, scene)
         material = _material(screen)
         image = bpy.data.images.new("Screen Sync Placement Rollback Image", 16, 16)
         ownership_id = screen[OWNERSHIP_KEY]
@@ -3763,9 +4372,11 @@ def _assert_spawn_placement_rollback(operators):
             image_name=image.name,
             metadata=_test_id_metadata(screen),
         )
-        raise RuntimeError("controlled active-scene placement failure")
+        raise ScreenPlacementError(
+            "controlled active-scene placement failure"
+        )
 
-    operators.place_generated_screen_in_active_scene = fail_active_scene_placement
+    screen_service.make_generated_screen_visible = fail_active_scene_placement
     try:
         try:
             result = bpy.ops.screen_sync.spawn_device()
@@ -3780,7 +4391,7 @@ def _assert_spawn_placement_rollback(operators):
                 ) from error
             result = {"CANCELLED"}
     finally:
-        operators.place_generated_screen_in_active_scene = original_placement
+        screen_service.make_generated_screen_visible = original_visibility
 
     if result != {"CANCELLED"}:
         raise AssertionError(f"Placement failure did not cancel: {result}")
@@ -3818,6 +4429,274 @@ def _assert_spawn_placement_rollback(operators):
             raise AssertionError(
                 f"Placement rollback altered canonical resource: {resource_name}"
             )
+
+
+def _activate_test_collection(name):
+    scene = bpy.context.scene
+    collection = bpy.data.collections.new(name)
+    scene.collection.children.link(collection)
+    layer_collection = bpy.context.view_layer.layer_collection.children.get(
+        collection.name
+    )
+    if layer_collection is None:
+        raise AssertionError("Test collection is absent from the active view layer")
+    bpy.context.view_layer.active_layer_collection = layer_collection
+    return collection
+
+
+def _assert_exact_device_collection(screen, expected_collection):
+    from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
+
+    actual_collections = tuple(screen.users_collection)
+    if actual_collections != (expected_collection,):
+        raise AssertionError(
+            "Generated device was not placed exactly once in the active "
+            f"collection: {[collection.name for collection in actual_collections]}"
+        )
+    if (
+        bpy.context.scene.collection.objects.get(screen.name)
+        is screen
+        and expected_collection is not bpy.context.scene.collection
+    ):
+        raise AssertionError("Generated device has duplicate root membership")
+    resource_collection = bpy.data.collections.get(RESOURCE_COLLECTION_NAME)
+    if (
+        resource_collection is not None
+        and resource_collection.objects.get(screen.name) is screen
+    ):
+        raise AssertionError("Generated device was placed in template resources")
+
+
+def _assert_all_creation_paths_place_exactly_once():
+    import figma_screen_sync as addon
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    addon.unregister()
+    addon.register()
+    with tempfile.TemporaryDirectory(
+        prefix="screen-sync-placement-"
+    ) as directory:
+        try:
+            project_path = Path(directory) / "Placement.blend"
+            bpy.ops.wm.save_as_mainfile(
+                filepath=str(project_path),
+                check_existing=False,
+            )
+            target_collection = _activate_test_collection(
+                "Screen Sync Output Target"
+            )
+
+            spawn_result = bpy.ops.screen_sync.spawn_device()
+            if spawn_result != {"FINISHED"}:
+                raise AssertionError(f"Direct spawn failed: {spawn_result}")
+            _assert_exact_device_collection(
+                bpy.context.view_layer.objects.active,
+                target_collection,
+            )
+
+            import_result = bpy.ops.screen_sync.import_image(
+                filepath=str(IMAGE_FIXTURE)
+            )
+            if import_result != {"FINISHED"}:
+                raise AssertionError(f"Local import failed: {import_result}")
+            _assert_exact_device_collection(
+                bpy.context.view_layer.objects.active,
+                target_collection,
+            )
+
+            start_result = bpy.ops.screen_sync.start_bridge()
+            if start_result != {"FINISHED"}:
+                raise AssertionError(f"Bridge start failed: {start_result}")
+            controller = addon.get_bridge_controller()
+            if not controller._enqueue_payload(
+                _payload("placement:bridge", "Placement Bridge")
+            ):
+                raise AssertionError("Bridge placement payload was not queued")
+            addon._main_thread_timer()
+            bridge_screen = _screen_for_node("placement:bridge")
+            if bridge_screen is None:
+                raise AssertionError("Bridge placement did not create a screen")
+            _assert_exact_device_collection(
+                bridge_screen,
+                target_collection,
+            )
+        finally:
+            addon.unregister()
+
+
+def _assert_creation_failure_is_atomic(path_name, stage_name):
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.device_parameters import DeviceParameters
+    from figma_screen_sync.screen_service import (
+        create_or_update_screen,
+        import_local_image,
+        spawn_device,
+    )
+    from figma_screen_sync.template_resources import ensure_template_resources
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+    _activate_test_collection(
+        f"Atomic {path_name} {stage_name} Target"
+    )
+    temporary_directory = tempfile.TemporaryDirectory(
+        prefix=f"screen-sync-atomic-{path_name}-{stage_name}-"
+    )
+    try:
+        project_path = Path(temporary_directory.name) / "Atomic.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        if path_name == "direct":
+            action = lambda: spawn_device(DeviceParameters())
+        elif path_name == "local":
+            action = lambda: import_local_image(str(IMAGE_FIXTURE))
+        elif path_name == "bridge":
+            action = lambda: create_or_update_screen(
+                _payload(
+                    f"atomic:{stage_name}",
+                    f"Atomic {stage_name}",
+                )
+            )
+        else:
+            raise AssertionError(f"Unknown atomic creation path: {path_name}")
+
+        canonical_resources = {
+            "source": bpy.data.objects["ScreenCreator_Base"],
+            "screen": bpy.data.materials["CID_Screen"],
+            "body": bpy.data.materials["CID_Body"],
+            "screen_bevel": bpy.data.materials["CID_ScreenBevel.001"],
+        }
+        inventory_before = _inventory()
+        if stage_name == "post-link":
+            attribute_name = "_link_device_to_active_scene"
+        elif stage_name == "post-create":
+            attribute_name = "make_generated_screen_visible"
+        else:
+            raise AssertionError(f"Unknown atomic creation stage: {stage_name}")
+        original = getattr(screen_service, attribute_name)
+
+        def fail_after_stage(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError(
+                f"controlled {path_name} {stage_name} failure"
+            )
+
+        setattr(screen_service, attribute_name, fail_after_stage)
+        try:
+            _assert_raises(
+                action,
+                RuntimeError,
+                f"controlled {path_name} {stage_name} failure",
+            )
+        finally:
+            setattr(screen_service, attribute_name, original)
+        if _inventory() != inventory_before:
+            raise AssertionError(
+                f"{path_name} {stage_name} failure leaked owned datablocks"
+            )
+        current_resources = {
+            "source": bpy.data.objects.get("ScreenCreator_Base"),
+            "screen": bpy.data.materials.get("CID_Screen"),
+            "body": bpy.data.materials.get("CID_Body"),
+            "screen_bevel": bpy.data.materials.get("CID_ScreenBevel.001"),
+        }
+        if current_resources != canonical_resources:
+            raise AssertionError(
+                f"{path_name} {stage_name} failure changed canonical resources"
+            )
+    finally:
+        temporary_directory.cleanup()
+
+
+def _assert_all_creation_failures_are_atomic():
+    for path_name in ("direct", "local", "bridge"):
+        for stage_name in ("post-link", "post-create"):
+            _assert_creation_failure_is_atomic(path_name, stage_name)
+
+
+def _assert_local_import_cleans_image_after_parameter_read_failure():
+    import figma_screen_sync.device_parameters as device_parameters
+    from figma_screen_sync.screen_service import import_local_image
+    from figma_screen_sync.template_resources import ensure_template_resources
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+    images_before = {
+        image.as_pointer()
+        for image in bpy.data.images
+    }
+    original_read = device_parameters.read_device_parameters
+
+    def fail_parameter_read(_screen):
+        raise RuntimeError("controlled local parameter-read failure")
+
+    device_parameters.read_device_parameters = fail_parameter_read
+    try:
+        _assert_raises(
+            lambda: import_local_image(str(IMAGE_FIXTURE)),
+            RuntimeError,
+            "controlled local parameter-read failure",
+        )
+    finally:
+        device_parameters.read_device_parameters = original_read
+    images_after = {
+        image.as_pointer()
+        for image in bpy.data.images
+    }
+    if images_after != images_before:
+        raise AssertionError(
+            "Local parameter-read failure leaked the loaded image datablock"
+        )
+
+
+def _assert_template_error_guidance_distinguishes_missing_library():
+    import figma_screen_sync.operators as operators
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    missing_error = ScreenSyncError(
+        "Bundled template resource library is missing. "
+        "Reinstall the Screen Sync add-on."
+    )
+    missing_message = operators._spawn_error_message(
+        "template",
+        missing_error,
+    )
+    if missing_message != (
+        "Device spawn failed: Reinstall the Screen Sync add-on, then try again."
+    ):
+        raise AssertionError(
+            f"Missing library guidance was incorrect: {missing_message}"
+        )
+    incompatible_message = operators._spawn_error_message(
+        "template",
+        ScreenSyncError(
+            "ScreenCreator v01d socket contract. "
+            "Use Restore Bundled Template."
+        ),
+    )
+    if incompatible_message != (
+        "Device spawn failed: Restore Bundled Template, then try again."
+    ):
+        raise AssertionError(
+            f"Incompatible source guidance was incorrect: {incompatible_message}"
+        )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    original_library_path = template_resources.resource_library_path
+    template_resources.resource_library_path = lambda: Path(
+        "/missing/screen_creator_library.blend"
+    )
+    try:
+        _assert_raises(
+            template_resources.ensure_template_resources,
+            ScreenSyncError,
+            "Reinstall the Screen Sync add-on.",
+        )
+    finally:
+        template_resources.resource_library_path = original_library_path
 
 
 def _assert_spawn_operator_and_curated_panel():
@@ -4036,7 +4915,7 @@ def _assert_spawn_operator_and_curated_panel():
             )
 
         initialization_message = (
-            "Device spawn failed: Restore Bundled Template, then try again."
+            "Device spawn failed: Reinstall the Screen Sync add-on, then try again."
         )
         operators.ensure_template_resources = fail_template_initialization
         try:
@@ -4741,6 +5620,18 @@ def main():
     if os.environ.get("SCREEN_SYNC_TASK_4_ONLY") == "1":
         _assert_spawn_operator_and_curated_panel()
         print("SCREEN_SYNC_TASK_4_FOCUSED_PASS")
+        return
+
+    if os.environ.get("SCREEN_SYNC_FINAL_FIX_ONLY") == "1":
+        _assert_v01c_source_requires_restore()
+        _assert_v01c_generated_device_upgrade()
+        _assert_device_parameter_writes_are_transactional()
+        _assert_selected_device_mid_write_failure_is_atomic()
+        _assert_all_creation_paths_place_exactly_once()
+        _assert_all_creation_failures_are_atomic()
+        _assert_local_import_cleans_image_after_parameter_read_failure()
+        _assert_template_error_guidance_distinguishes_missing_library()
+        print("SCREEN_SYNC_FINAL_FIX_FOCUSED_PASS")
         return
 
     _assert_blank_start_initializes_template()
