@@ -18,6 +18,39 @@ IMAGE_FIXTURE = SCREEN_SYNC_ROOT / "fixtures" / "screen-320x180.png"
 OWNERSHIP_KEY = "screen_sync_ownership_id"
 GENERATED_MATERIAL_KEY = "screen_sync_generated_material"
 GENERATED_IMAGE_KEY = "screen_sync_generated_image"
+EXPECTED_INPUTS = {
+    "Socket_2": ("Width", "NodeSocketFloat"),
+    "Socket_3": ("Height", "NodeSocketFloat"),
+    "Socket_4": ("ScreenBevel", "NodeSocketFloat"),
+    "Socket_5": ("Device_Tickness", "NodeSocketFloat"),
+    "Socket_6": ("BevelAmount", "NodeSocketFloat"),
+    "Socket_7": ("BevelSegments", "NodeSocketInt"),
+    "Socket_8": ("BevelShape", "NodeSocketFloat"),
+    "Socket_9": ("Device_ThicknessScale", "NodeSocketFloat"),
+    "Socket_14": ("CIDScreenBevel", "NodeSocketMaterial"),
+    "Socket_15": ("CIDBody", "NodeSocketMaterial"),
+    "Socket_16": ("CIDScreen", "NodeSocketMaterial"),
+    "Socket_17": ("Body_On/Off", "NodeSocketBool"),
+    "Socket_18": ("ScreenBevel_On/Off", "NodeSocketBool"),
+    "Socket_19": ("X/Y Vertices", "NodeSocketInt"),
+    "Socket_24": ("CurveDeform", "NodeSocketObject"),
+    "Socket_26": ("CurveDeform/On/Off", "NodeSocketBool"),
+    "Socket_28": ("Axis", "NodeSocketVector"),
+}
+EXPECTED_DEFAULTS = {
+    "Socket_2": 65.0,
+    "Socket_3": 65.0,
+    "Socket_4": 7.0,
+    "Socket_5": 10.0,
+    "Socket_6": 0.005,
+    "Socket_7": 10,
+    "Socket_8": 0.5,
+    "Socket_9": 1.0,
+    "Socket_19": 2,
+    "Socket_24": None,
+    "Socket_26": False,
+    "Socket_28": (-1.0, 0.0, 0.0),
+}
 
 
 def _payload(node_id, frame_name, width_px=320, height_px=180):
@@ -2521,6 +2554,33 @@ def _assert_validation_requires_use_nodes(screen_service, error_type):
         screen_service.bpy = original_bpy
 
 
+def _assert_v01d_source_contract(contract):
+    modifier = contract.modifier
+    interface_items = modifier.node_group.interface.items_tree
+    for socket_id, (expected_name, expected_type) in EXPECTED_INPUTS.items():
+        socket = interface_items.get(socket_id)
+        if socket is None:
+            raise AssertionError(f"Missing source contract input: {socket_id}")
+        if socket.in_out != "INPUT":
+            raise AssertionError(f"Source contract input direction: {socket_id}")
+        if socket.name != expected_name:
+            raise AssertionError(f"Source contract input name: {socket_id}")
+        if socket.socket_type != expected_type:
+            raise AssertionError(f"Source contract input type: {socket_id}")
+
+    inputs = modifier.properties.inputs
+    for socket_id, expected_value in EXPECTED_DEFAULTS.items():
+        actual_value = getattr(inputs, socket_id).value
+        if isinstance(expected_value, tuple):
+            actual_value = tuple(actual_value)
+        if isinstance(expected_value, float):
+            _assert_close(actual_value, expected_value)
+        elif actual_value != expected_value:
+            raise AssertionError(
+                f"Source contract default: {socket_id}={actual_value!r}"
+            )
+
+
 class _PanelLayout:
     def __init__(self):
         self.operations = []
@@ -3210,6 +3270,7 @@ def main():
         raise AssertionError("Source contract returned the wrong image node")
     if not source_material.use_nodes:
         raise AssertionError("Source fixture material must use nodes")
+    _assert_v01d_source_contract(contract)
     _assert_validation_requires_use_nodes(screen_service, ScreenSyncError)
 
     payload_a = _payload("1:2", "Primary Screen")

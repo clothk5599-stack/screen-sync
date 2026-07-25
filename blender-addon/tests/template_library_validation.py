@@ -13,9 +13,42 @@ REQUIRED_OBJECTS = {"ScreenCreator_Base"}
 REQUIRED_MATERIALS = {"CID_Screen", "CID_Body", "CID_ScreenBevel.001"}
 REQUIRED_NODE_GROUP = "ScreenCreator"
 REQUIRED_COLLECTION = "Screen Sync Resources"
-REQUIRED_VERSION = "1.0.0"
+REQUIRED_VERSION = "1.1.0"
 VERSION_PROPERTY = "screen_sync_template_version"
 TEST_MODE_ENV = "SCREEN_SYNC_TEMPLATE_LIBRARY_TEST_MODE"
+EXPECTED_INPUTS = {
+    "Socket_2": ("Width", "NodeSocketFloat"),
+    "Socket_3": ("Height", "NodeSocketFloat"),
+    "Socket_4": ("ScreenBevel", "NodeSocketFloat"),
+    "Socket_5": ("Device_Tickness", "NodeSocketFloat"),
+    "Socket_6": ("BevelAmount", "NodeSocketFloat"),
+    "Socket_7": ("BevelSegments", "NodeSocketInt"),
+    "Socket_8": ("BevelShape", "NodeSocketFloat"),
+    "Socket_9": ("Device_ThicknessScale", "NodeSocketFloat"),
+    "Socket_14": ("CIDScreenBevel", "NodeSocketMaterial"),
+    "Socket_15": ("CIDBody", "NodeSocketMaterial"),
+    "Socket_16": ("CIDScreen", "NodeSocketMaterial"),
+    "Socket_17": ("Body_On/Off", "NodeSocketBool"),
+    "Socket_18": ("ScreenBevel_On/Off", "NodeSocketBool"),
+    "Socket_19": ("X/Y Vertices", "NodeSocketInt"),
+    "Socket_24": ("CurveDeform", "NodeSocketObject"),
+    "Socket_26": ("CurveDeform/On/Off", "NodeSocketBool"),
+    "Socket_28": ("Axis", "NodeSocketVector"),
+}
+EXPECTED_DEFAULTS = {
+    "Socket_2": 65.0,
+    "Socket_3": 65.0,
+    "Socket_4": 7.0,
+    "Socket_5": 10.0,
+    "Socket_6": 0.005,
+    "Socket_7": 10,
+    "Socket_8": 0.5,
+    "Socket_9": 1.0,
+    "Socket_19": 2,
+    "Socket_24": None,
+    "Socket_26": False,
+    "Socket_28": (-1.0, 0.0, 0.0),
+}
 EXPECTED_OBJECT_NAMES = {"ScreenCreator_Base"}
 EXPECTED_COLLECTION_NAMES = {"Screen Sync Resources"}
 EXPECTED_MESH_NAMES = {"Plane"}
@@ -24,6 +57,7 @@ EXPECTED_NODE_GROUP_NAMES = {
     ".sl_incompatible_render_engine",
     "COORD DETECT.064",
     "CRT/LCD Shader",
+    "Curve Deform",
     "Pixelise",
     "Screen glass",
     "ScreenCreator",
@@ -285,6 +319,27 @@ def _assert_template_contract(template_object: bpy.types.Object) -> None:
     assert template_object.hide_render is True
 
 
+def _assert_v01d_interface(template_object: bpy.types.Object) -> None:
+    modifier = template_object.modifiers["ScreenCreation"]
+    interface_items = modifier.node_group.interface.items_tree
+    for socket_id, (expected_name, expected_type) in EXPECTED_INPUTS.items():
+        socket = interface_items.get(socket_id)
+        assert socket is not None, f"Missing interface input: {socket_id}"
+        assert socket.in_out == "INPUT", socket_id
+        assert socket.name == expected_name, socket_id
+        assert socket.socket_type == expected_type, socket_id
+
+    inputs = modifier.properties.inputs
+    for socket_id, expected_value in EXPECTED_DEFAULTS.items():
+        actual_value = getattr(inputs, socket_id).value
+        if isinstance(expected_value, tuple):
+            actual_value = tuple(actual_value)
+        if isinstance(expected_value, float):
+            assert abs(actual_value - expected_value) <= 0.00001, socket_id
+        else:
+            assert actual_value == expected_value, socket_id
+
+
 def _assert_exact_artifact_names(
     artifact_type: str, actual_names: set[str], expected_names: set[str]
 ) -> None:
@@ -418,13 +473,21 @@ def _assert_complete_dependency_graph() -> None:
         assert image.packed_file is not None, f"Unpacked image: {image.name}"
 
 
+def _assert_embedded_node_groups() -> None:
+    for node_group in bpy.data.node_groups:
+        assert node_group.library is None, f"Linked node group: {node_group.name}"
+        assert node_group.is_editable, f"Read-only node group: {node_group.name}"
+
+
 def main() -> None:
     _load_template_library()
 
     template_object = bpy.data.objects["ScreenCreator_Base"]
     _assert_resource_collection(template_object)
     _assert_template_contract(template_object)
+    _assert_v01d_interface(template_object)
     _assert_complete_dependency_graph()
+    _assert_embedded_node_groups()
     print("SCREEN_SYNC_TEMPLATE_LIBRARY_PASS")
 
 
