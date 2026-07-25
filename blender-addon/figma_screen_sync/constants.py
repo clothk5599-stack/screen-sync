@@ -23,6 +23,13 @@ CURVE_VERTICES_SOCKET_ID = "Socket_19"
 CURVE_OBJECT_SOCKET_ID = "Socket_24"
 CURVE_ENABLED_SOCKET_ID = "Socket_26"
 CURVE_AXIS_SOCKET_ID = "Socket_28"
+DEVICE_PARAMETER_UI_LABELS = {
+    WIDTH_SOCKET_ID: "Width (mm)",
+    HEIGHT_SOCKET_ID: "Height (mm)",
+    SCREEN_BEVEL_SOCKET_ID: "Screen bevel (mm)",
+    DEVICE_THICKNESS_SOCKET_ID: "Device thickness (mm)",
+    BEVEL_AMOUNT_SOCKET_ID: "Bevel amount (mm)",
+}
 IMAGE_NODE_NAME = "Image Texture"
 RESOURCE_COLLECTION_NAME = "Screen Sync Resources"
 RESOURCE_LIBRARY_FILENAME = "screen_creator_library.blend"

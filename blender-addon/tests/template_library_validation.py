@@ -9,6 +9,19 @@ import tempfile
 import bpy
 
 
+ADDON_ROOT = Path(__file__).resolve().parents[1]
+if str(ADDON_ROOT) not in sys.path:
+    sys.path.insert(0, str(ADDON_ROOT))
+
+from template_contract_manifest import (
+    SHIPPED_DATABLOCK_NAMES,
+    validate_dependency_topology,
+    validate_interface_manifest,
+    validate_modifier_defaults,
+    validate_shipped_datablocks_local_editable,
+)
+
+
 REQUIRED_OBJECTS = {"ScreenCreator_Base"}
 REQUIRED_MATERIALS = {"CID_Screen", "CID_Body", "CID_ScreenBevel.001"}
 REQUIRED_NODE_GROUP = "ScreenCreator"
@@ -16,57 +29,12 @@ REQUIRED_COLLECTION = "Screen Sync Resources"
 REQUIRED_VERSION = "1.1.0"
 VERSION_PROPERTY = "screen_sync_template_version"
 TEST_MODE_ENV = "SCREEN_SYNC_TEMPLATE_LIBRARY_TEST_MODE"
-EXPECTED_INPUTS = {
-    "Socket_2": ("Width", "NodeSocketFloat"),
-    "Socket_3": ("Height", "NodeSocketFloat"),
-    "Socket_4": ("ScreenBevel", "NodeSocketFloat"),
-    "Socket_5": ("Device_Tickness", "NodeSocketFloat"),
-    "Socket_6": ("BevelAmount", "NodeSocketFloat"),
-    "Socket_7": ("BevelSegments", "NodeSocketInt"),
-    "Socket_8": ("BevelShape", "NodeSocketFloat"),
-    "Socket_9": ("Device_ThicknessScale", "NodeSocketFloat"),
-    "Socket_14": ("CIDScreenBevel", "NodeSocketMaterial"),
-    "Socket_15": ("CIDBody", "NodeSocketMaterial"),
-    "Socket_16": ("CIDScreen", "NodeSocketMaterial"),
-    "Socket_17": ("Body_On/Off", "NodeSocketBool"),
-    "Socket_18": ("ScreenBevel_On/Off", "NodeSocketBool"),
-    "Socket_19": ("X/Y Vertices", "NodeSocketInt"),
-    "Socket_24": ("CurveDeform", "NodeSocketObject"),
-    "Socket_26": ("CurveDeform/On/Off", "NodeSocketBool"),
-    "Socket_28": ("Axis", "NodeSocketVector"),
-}
-EXPECTED_DEFAULTS = {
-    "Socket_2": 65.0,
-    "Socket_3": 65.0,
-    "Socket_4": 7.0,
-    "Socket_5": 10.0,
-    "Socket_6": 0.005,
-    "Socket_7": 10,
-    "Socket_8": 0.5,
-    "Socket_9": 1.0,
-    "Socket_19": 2,
-    "Socket_24": None,
-    "Socket_26": False,
-    "Socket_28": (-1.0, 0.0, 0.0),
-}
-EXPECTED_OBJECT_NAMES = {"ScreenCreator_Base"}
-EXPECTED_COLLECTION_NAMES = {"Screen Sync Resources"}
-EXPECTED_MESH_NAMES = {"Plane"}
-EXPECTED_MATERIAL_NAMES = {"CID_Body", "CID_Screen", "CID_ScreenBevel.001"}
-EXPECTED_NODE_GROUP_NAMES = {
-    ".sl_incompatible_render_engine",
-    "COORD DETECT.064",
-    "CRT/LCD Shader",
-    "Curve Deform",
-    "Pixelise",
-    "Screen glass",
-    "ScreenCreator",
-    "brushed_metal",
-    "normal_bake",
-    "vector_detect.013",
-    "wave glass",
-}
-EXPECTED_IMAGE_NAMES = {"pixel_LCD.png", "pixel_crt.jpg"}
+EXPECTED_OBJECT_NAMES = set(SHIPPED_DATABLOCK_NAMES["objects"])
+EXPECTED_COLLECTION_NAMES = set(SHIPPED_DATABLOCK_NAMES["collections"])
+EXPECTED_MESH_NAMES = set(SHIPPED_DATABLOCK_NAMES["meshes"])
+EXPECTED_MATERIAL_NAMES = set(SHIPPED_DATABLOCK_NAMES["materials"])
+EXPECTED_NODE_GROUP_NAMES = set(SHIPPED_DATABLOCK_NAMES["node_groups"])
+EXPECTED_IMAGE_NAMES = set(SHIPPED_DATABLOCK_NAMES["images"])
 
 
 def _load_builder_module():
@@ -260,6 +228,120 @@ def _assert_source_collection_is_refused_or_reused_cleanly() -> None:
             os.environ["SCREEN_SYNC_TEMPLATE_LIBRARY"] = original_output
 
 
+def _assert_builder_rejects_mutated_library(
+    builder, library_path: Path, mutate_library
+) -> None:
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        invalid_library_path = Path(temporary_directory) / "invalid_library.blend"
+        bpy.ops.wm.open_mainfile(filepath=str(library_path), load_ui=False)
+        mutate_library()
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(invalid_library_path), check_existing=False
+        )
+        _expect_runtime_error(
+            lambda: builder._validate_written_library(invalid_library_path)
+        )
+
+
+def _assert_builder_rejects_complete_interface_drift() -> None:
+    builder = _load_builder_module()
+    library_path = Path(os.environ["SCREEN_SYNC_TEMPLATE_LIBRARY"]).resolve()
+
+    def add_extra_socket() -> None:
+        bpy.data.node_groups[REQUIRED_NODE_GROUP].interface.new_socket(
+            name="Unexpected Input",
+            in_out="INPUT",
+            socket_type="NodeSocketFloat",
+        )
+
+    def add_extra_panel() -> None:
+        bpy.data.node_groups[REQUIRED_NODE_GROUP].interface.new_panel(
+            name="Unexpected Panel"
+        )
+
+    def reorder_width() -> None:
+        interface = bpy.data.node_groups[REQUIRED_NODE_GROUP].interface
+        interface.move(interface.items_tree["Socket_2"], len(interface.items_tree) - 1)
+
+    def remove_geometry_output() -> None:
+        interface = bpy.data.node_groups[REQUIRED_NODE_GROUP].interface
+        interface.remove(interface.items_tree["Socket_1"])
+
+    for mutate_library in (
+        add_extra_socket,
+        add_extra_panel,
+        reorder_width,
+        remove_geometry_output,
+    ):
+        _assert_builder_rejects_mutated_library(
+            builder, library_path, mutate_library
+        )
+
+
+def _assert_builder_rejects_dependency_topology_drift() -> None:
+    builder = _load_builder_module()
+    library_path = Path(os.environ["SCREEN_SYNC_TEMPLATE_LIBRARY"]).resolve()
+
+    def swap_modifier_material_assignments() -> None:
+        inputs = bpy.data.objects["ScreenCreator_Base"].modifiers[
+            "ScreenCreation"
+        ].properties.inputs
+        screen_bevel = inputs.Socket_14.value
+        inputs.Socket_14.value = inputs.Socket_15.value
+        inputs.Socket_15.value = screen_bevel
+
+    def swap_image_node_assignments() -> None:
+        nodes = bpy.data.node_groups["CRT/LCD Shader"].nodes
+        crt_image = nodes["Image Texture"].image
+        nodes["Image Texture"].image = nodes["Image Texture.001"].image
+        nodes["Image Texture.001"].image = crt_image
+
+    def swap_material_group_assignments() -> None:
+        body_group = bpy.data.materials["CID_Body"].node_tree.nodes["Group"]
+        screen_group = bpy.data.materials["CID_Screen"].node_tree.nodes["Group"]
+        body_node_tree = body_group.node_tree
+        body_group.node_tree = screen_group.node_tree
+        screen_group.node_tree = body_node_tree
+
+    for mutate_library in (
+        swap_modifier_material_assignments,
+        swap_image_node_assignments,
+        swap_material_group_assignments,
+    ):
+        _assert_builder_rejects_mutated_library(
+            builder, library_path, mutate_library
+        )
+
+
+def _assert_builder_rejects_non_metric_source() -> None:
+    builder = _load_builder_module()
+    source_path = Path(os.environ["SCREEN_SYNC_SOURCE_BLEND"]).resolve()
+    original_source = os.environ.get("SCREEN_SYNC_SOURCE_BLEND")
+    original_output = os.environ.get("SCREEN_SYNC_TEMPLATE_LIBRARY")
+    try:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_root = Path(temporary_directory)
+            invalid_source_path = temporary_root / "non_metric_source.blend"
+            output_path = temporary_root / "output.blend"
+            bpy.ops.wm.open_mainfile(filepath=str(source_path), load_ui=False)
+            bpy.context.scene.unit_settings.system = "NONE"
+            bpy.ops.wm.save_as_mainfile(
+                filepath=str(invalid_source_path), check_existing=False
+            )
+            os.environ["SCREEN_SYNC_SOURCE_BLEND"] = str(invalid_source_path)
+            os.environ["SCREEN_SYNC_TEMPLATE_LIBRARY"] = str(output_path)
+            _expect_runtime_error(builder.main)
+    finally:
+        if original_source is None:
+            os.environ.pop("SCREEN_SYNC_SOURCE_BLEND", None)
+        else:
+            os.environ["SCREEN_SYNC_SOURCE_BLEND"] = original_source
+        if original_output is None:
+            os.environ.pop("SCREEN_SYNC_TEMPLATE_LIBRARY", None)
+        else:
+            os.environ["SCREEN_SYNC_TEMPLATE_LIBRARY"] = original_output
+
+
 def _run_regression_mode() -> bool:
     if os.environ.get(TEST_MODE_ENV) == "path-aliases":
         _assert_path_aliases_are_refused()
@@ -280,6 +362,18 @@ def _run_regression_mode() -> bool:
     if os.environ.get(TEST_MODE_ENV) == "source-collection":
         _assert_source_collection_is_refused_or_reused_cleanly()
         print("SCREEN_SYNC_TEMPLATE_LIBRARY_SOURCE_COLLECTION_PASS")
+        return True
+    if os.environ.get(TEST_MODE_ENV) == "full-interface":
+        _assert_builder_rejects_complete_interface_drift()
+        print("SCREEN_SYNC_TEMPLATE_LIBRARY_FULL_INTERFACE_PASS")
+        return True
+    if os.environ.get(TEST_MODE_ENV) == "dependency-topology":
+        _assert_builder_rejects_dependency_topology_drift()
+        print("SCREEN_SYNC_TEMPLATE_LIBRARY_DEPENDENCY_TOPOLOGY_PASS")
+        return True
+    if os.environ.get(TEST_MODE_ENV) == "source-units":
+        _assert_builder_rejects_non_metric_source()
+        print("SCREEN_SYNC_TEMPLATE_LIBRARY_SOURCE_UNITS_PASS")
         return True
     return False
 
@@ -307,10 +401,6 @@ def _assert_resource_collection(template_object: bpy.types.Object) -> None:
 
 
 def _assert_template_contract(template_object: bpy.types.Object) -> None:
-    addon_root = Path(__file__).resolve().parents[1]
-    if str(addon_root) not in sys.path:
-        sys.path.insert(0, str(addon_root))
-
     from figma_screen_sync.screen_service import validate_source_contract
 
     contract = validate_source_contract()
@@ -321,23 +411,8 @@ def _assert_template_contract(template_object: bpy.types.Object) -> None:
 
 def _assert_v01d_interface(template_object: bpy.types.Object) -> None:
     modifier = template_object.modifiers["ScreenCreation"]
-    interface_items = modifier.node_group.interface.items_tree
-    for socket_id, (expected_name, expected_type) in EXPECTED_INPUTS.items():
-        socket = interface_items.get(socket_id)
-        assert socket is not None, f"Missing interface input: {socket_id}"
-        assert socket.in_out == "INPUT", socket_id
-        assert socket.name == expected_name, socket_id
-        assert socket.socket_type == expected_type, socket_id
-
-    inputs = modifier.properties.inputs
-    for socket_id, expected_value in EXPECTED_DEFAULTS.items():
-        actual_value = getattr(inputs, socket_id).value
-        if isinstance(expected_value, tuple):
-            actual_value = tuple(actual_value)
-        if isinstance(expected_value, float):
-            assert abs(actual_value - expected_value) <= 0.00001, socket_id
-        else:
-            assert actual_value == expected_value, socket_id
+    validate_interface_manifest(modifier.node_group, AssertionError)
+    validate_modifier_defaults(modifier, AssertionError)
 
 
 def _assert_exact_artifact_names(
@@ -471,12 +546,8 @@ def _assert_complete_dependency_graph() -> None:
     for image in bpy.data.images:
         assert image.source != "VIEWER", f"Unexpected viewer image: {image.name}"
         assert image.packed_file is not None, f"Unpacked image: {image.name}"
-
-
-def _assert_embedded_node_groups() -> None:
-    for node_group in bpy.data.node_groups:
-        assert node_group.library is None, f"Linked node group: {node_group.name}"
-        assert node_group.is_editable, f"Read-only node group: {node_group.name}"
+    validate_shipped_datablocks_local_editable(bpy, AssertionError)
+    validate_dependency_topology(bpy, AssertionError)
 
 
 def main() -> None:
@@ -487,7 +558,6 @@ def main() -> None:
     _assert_template_contract(template_object)
     _assert_v01d_interface(template_object)
     _assert_complete_dependency_graph()
-    _assert_embedded_node_groups()
     print("SCREEN_SYNC_TEMPLATE_LIBRARY_PASS")
 
 

@@ -13,44 +13,20 @@ import bpy
 
 
 ADDON_ROOT = Path(__file__).resolve().parents[1]
+if str(ADDON_ROOT) not in sys.path:
+    sys.path.insert(0, str(ADDON_ROOT))
+
+from template_contract_manifest import (
+    validate_interface_manifest,
+    validate_millimeter_semantics,
+    validate_modifier_defaults,
+)
+
 SCREEN_SYNC_ROOT = ADDON_ROOT.parent
 IMAGE_FIXTURE = SCREEN_SYNC_ROOT / "fixtures" / "screen-320x180.png"
 OWNERSHIP_KEY = "screen_sync_ownership_id"
 GENERATED_MATERIAL_KEY = "screen_sync_generated_material"
 GENERATED_IMAGE_KEY = "screen_sync_generated_image"
-EXPECTED_INPUTS = {
-    "Socket_2": ("Width", "NodeSocketFloat"),
-    "Socket_3": ("Height", "NodeSocketFloat"),
-    "Socket_4": ("ScreenBevel", "NodeSocketFloat"),
-    "Socket_5": ("Device_Tickness", "NodeSocketFloat"),
-    "Socket_6": ("BevelAmount", "NodeSocketFloat"),
-    "Socket_7": ("BevelSegments", "NodeSocketInt"),
-    "Socket_8": ("BevelShape", "NodeSocketFloat"),
-    "Socket_9": ("Device_ThicknessScale", "NodeSocketFloat"),
-    "Socket_14": ("CIDScreenBevel", "NodeSocketMaterial"),
-    "Socket_15": ("CIDBody", "NodeSocketMaterial"),
-    "Socket_16": ("CIDScreen", "NodeSocketMaterial"),
-    "Socket_17": ("Body_On/Off", "NodeSocketBool"),
-    "Socket_18": ("ScreenBevel_On/Off", "NodeSocketBool"),
-    "Socket_19": ("X/Y Vertices", "NodeSocketInt"),
-    "Socket_24": ("CurveDeform", "NodeSocketObject"),
-    "Socket_26": ("CurveDeform/On/Off", "NodeSocketBool"),
-    "Socket_28": ("Axis", "NodeSocketVector"),
-}
-EXPECTED_DEFAULTS = {
-    "Socket_2": 65.0,
-    "Socket_3": 65.0,
-    "Socket_4": 7.0,
-    "Socket_5": 10.0,
-    "Socket_6": 0.005,
-    "Socket_7": 10,
-    "Socket_8": 0.5,
-    "Socket_9": 1.0,
-    "Socket_19": 2,
-    "Socket_24": None,
-    "Socket_26": False,
-    "Socket_28": (-1.0, 0.0, 0.0),
-}
 
 
 def _payload(node_id, frame_name, width_px=320, height_px=180):
@@ -1127,21 +1103,101 @@ def _assert_backup_name(datablock, canonical_name):
 
 
 def _assert_valid_customized_template_preserved():
+    from figma_screen_sync.constants import RESOURCE_COLLECTION_NAME
     from figma_screen_sync.template_resources import ensure_template_resources
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    source_object = ensure_template_resources().source_object
-    source_object["screen_sync_test_customization"] = "preserve-me"
-    inventory_before = _resource_inventory()
+    contract = ensure_template_resources()
+    source_object = contract.source_object
+    resource_collection = bpy.data.collections[RESOURCE_COLLECTION_NAME]
+    modifier = contract.modifier
+    inputs = modifier.properties.inputs
+    curve_data = bpy.data.curves.new("Task 1 Custom Curve", "CURVE")
+    curve_object = bpy.data.objects.new("Task 1 Custom Curve", curve_data)
+    bpy.context.scene.collection.objects.link(curve_object)
+    customized_values = {
+        "Socket_2": 92.25,
+        "Socket_3": 41.75,
+        "Socket_4": 6.5,
+        "Socket_5": 12.0,
+        "Socket_6": 0.0125,
+        "Socket_7": 4,
+        "Socket_8": 0.25,
+        "Socket_9": 0.75,
+        "Socket_17": False,
+        "Socket_18": True,
+        "Socket_19": 3,
+        "Socket_24": curve_object,
+        "Socket_26": True,
+        "Socket_28": (0.0, 1.0, 0.0),
+    }
+    customized_materials = {
+        "Socket_14": bpy.data.materials["CID_Screen"],
+        "Socket_15": bpy.data.materials["CID_ScreenBevel.001"],
+        "Socket_16": bpy.data.materials["CID_Body"],
+    }
+    original_values = {}
+    for socket_id in (*customized_values, *customized_materials):
+        original_value = getattr(inputs, socket_id).value
+        original_values[socket_id] = (
+            tuple(original_value) if socket_id == "Socket_28" else original_value
+        )
+    original_source_metadata = {
+        "screen_sync_template_version": source_object.get(
+            "screen_sync_template_version"
+        )
+    }
+    original_collection_metadata = {
+        "screen_sync_template_version": resource_collection.get(
+            "screen_sync_template_version"
+        )
+    }
+    try:
+        for socket_id, value in customized_values.items():
+            getattr(inputs, socket_id).value = value
+        for socket_id, material in customized_materials.items():
+            getattr(inputs, socket_id).value = material
+        source_object["screen_sync_template_version"] = "stale-source-version"
+        resource_collection["screen_sync_template_version"] = "stale-collection-version"
+        inventory_before = _resource_inventory()
 
-    repeated_contract = ensure_template_resources()
+        repeated_contract = ensure_template_resources()
 
-    if repeated_contract.source_object is not source_object:
-        raise AssertionError("Valid customized template was replaced")
-    if source_object.get("screen_sync_test_customization") != "preserve-me":
-        raise AssertionError("Valid customized template property was not preserved")
-    if _resource_inventory() != inventory_before:
-        raise AssertionError("Valid customized template changed inventories")
+        if repeated_contract.source_object is not source_object:
+            raise AssertionError("Valid customized template was replaced")
+        if repeated_contract.modifier != modifier:
+            raise AssertionError("Valid customized template modifier was replaced")
+        for socket_id, expected_value in customized_values.items():
+            actual_value = getattr(inputs, socket_id).value
+            if isinstance(expected_value, tuple):
+                actual_value = tuple(actual_value)
+            if isinstance(expected_value, float):
+                _assert_close(actual_value, expected_value)
+            elif actual_value != expected_value:
+                raise AssertionError(
+                    f"Fast path reset customized {socket_id}: {actual_value!r}"
+                )
+        for socket_id, material in customized_materials.items():
+            if getattr(inputs, socket_id).value is not material:
+                raise AssertionError(f"Fast path reset customized {socket_id}")
+        if source_object.get("screen_sync_template_version") != "stale-source-version":
+            raise AssertionError("Fast path overwrote stale source metadata")
+        if (
+            resource_collection.get("screen_sync_template_version")
+            != "stale-collection-version"
+        ):
+            raise AssertionError("Fast path overwrote stale collection metadata")
+        if _resource_inventory() != inventory_before:
+            raise AssertionError("Valid customized template changed inventories")
+        print("SCREEN_SYNC_TASK_1_CUSTOMIZED_TEMPLATE_PASS")
+    finally:
+        for socket_id, value in original_values.items():
+            getattr(inputs, socket_id).value = value
+        _restore_properties(source_object, original_source_metadata)
+        _restore_properties(resource_collection, original_collection_metadata)
+        _remove_test_object(curve_object)
+        if curve_data.users == 0:
+            bpy.data.curves.remove(curve_data, do_unlink=True)
 
 
 def _assert_incompatible_exact_template_refused():
@@ -2554,31 +2610,24 @@ def _assert_validation_requires_use_nodes(screen_service, error_type):
         screen_service.bpy = original_bpy
 
 
-def _assert_v01d_source_contract(contract):
-    modifier = contract.modifier
-    interface_items = modifier.node_group.interface.items_tree
-    for socket_id, (expected_name, expected_type) in EXPECTED_INPUTS.items():
-        socket = interface_items.get(socket_id)
-        if socket is None:
-            raise AssertionError(f"Missing source contract input: {socket_id}")
-        if socket.in_out != "INPUT":
-            raise AssertionError(f"Source contract input direction: {socket_id}")
-        if socket.name != expected_name:
-            raise AssertionError(f"Source contract input name: {socket_id}")
-        if socket.socket_type != expected_type:
-            raise AssertionError(f"Source contract input type: {socket_id}")
+def _assert_v01d_source_contract(contract, scene=None):
+    from figma_screen_sync.constants import DEVICE_PARAMETER_UI_LABELS
 
-    inputs = modifier.properties.inputs
-    for socket_id, expected_value in EXPECTED_DEFAULTS.items():
-        actual_value = getattr(inputs, socket_id).value
-        if isinstance(expected_value, tuple):
-            actual_value = tuple(actual_value)
-        if isinstance(expected_value, float):
-            _assert_close(actual_value, expected_value)
-        elif actual_value != expected_value:
-            raise AssertionError(
-                f"Source contract default: {socket_id}={actual_value!r}"
-            )
+    modifier = contract.modifier
+    validate_interface_manifest(modifier.node_group, AssertionError)
+    validate_modifier_defaults(modifier, AssertionError)
+    if scene is not None:
+        validate_millimeter_semantics(scene, modifier.node_group, AssertionError)
+    expected_labels = {
+        "Socket_2": "Width (mm)",
+        "Socket_3": "Height (mm)",
+        "Socket_4": "Screen bevel (mm)",
+        "Socket_5": "Device thickness (mm)",
+        "Socket_6": "Bevel amount (mm)",
+    }
+    for socket_id, expected_label in expected_labels.items():
+        if DEVICE_PARAMETER_UI_LABELS.get(socket_id) != expected_label:
+            raise AssertionError(f"Explicit UI label: {socket_id}")
 
 
 class _PanelLayout:
