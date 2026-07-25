@@ -133,6 +133,16 @@ class PackagingTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, normalized_readme)
 
+    def test_readme_records_release_verification_without_private_report(self):
+        readme = README.read_text(encoding="utf-8")
+
+        self.assertNotIn("delivery report", readme)
+        self.assertIn("Passed: `38` tests (`OK`)", readme)
+        self.assertIn("`SCREEN_SYNC_BLENDER_INTEGRATION_PASS`", readme)
+        self.assertIn("`SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`", readme)
+        self.assertIn("Passed: `21/21`", readme)
+        self.assertIn("`SCREEN_SYNC_ARCHIVE_MATRIX_PASS`", readme)
+
     def test_readme_documents_automatic_project_texture_storage(self):
         readme = README.read_text(encoding="utf-8")
 

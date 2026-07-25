@@ -258,11 +258,11 @@ cleanup before the new file loads.
 
 | Check | Result |
 | --- | --- |
-| Python add-on tests | Release 0.2.0 verification evidence is recorded in the delivery report. |
-| Blender fixture integration | Automated Blender acceptance is recorded from the 0.2.0 release matrix; this is not a live interactive desktop claim. |
-| Bundled template library | Validated against bundled template version `1.1.0` for release 0.2.0. |
-| Package build and ZIP integrity | Rebuilt from exact allowlists under `umask 022` and `umask 077`; final hashes below identify the release archives. |
-| Figma plugin Node tests | Release 0.2.0 verification evidence is recorded in the delivery report; live Figma desktop acceptance remains unclaimed. |
+| Python add-on tests | Passed: `38` tests (`OK`), including the release package and README assertions. |
+| Blender fixture integration | Passed with Blender 5.2.0 LTS; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` for automated device acceptance. |
+| Bundled template library | Passed with bundled template version `1.1.0`; output included `SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`. |
+| Package build and ZIP integrity | Passed under `umask 022` and `umask 077` with byte-identical archives, safe allowlisted paths, `unzip -t` success, and `SCREEN_SYNC_ARCHIVE_MATRIX_PASS`. |
+| Figma plugin Node tests | Passed: `21/21`; live Figma desktop acceptance remains pending and unclaimed. |
 
 Final archive SHA-256 values:
 
