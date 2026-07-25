@@ -87,7 +87,8 @@ device by hand.
 If the bundled library is missing, reinstall the Blender add-on instead of
 using Restore. Restore repairs an incompatible source already stored in the
 current `.blend`; reinstalling restores files that should ship inside the
-add-on.
+add-on. Reinstall guidance takes priority when the bundled library is missing,
+even if the current file also contains an incompatible template source.
 
 After the v01d source is restored,
 v0.1 Figma-linked devices are upgraded transactionally the next time their
@@ -132,6 +133,11 @@ records the generated material name, generated image name, and one unique
 ownership marker shared by those owned datablocks. Updates stop safely if
 metadata is missing or forged, if `CID_Screen` has been reassigned, or if the
 generated material is shared with another object.
+
+Project PNG writes share the Blender create/update transaction. If a later
+create, update, or v0.1 migration step fails, Screen Sync removes a newly
+created project PNG or restores the prior project PNG byte-for-byte and leaves
+no staging files.
 
 Every successful bridge start creates a fresh temporary session token. A
 session expires after 30 minutes without a successful handshake or authenticated
@@ -273,7 +279,7 @@ cleanup before the new file loads.
 
 | Check | Result |
 | --- | --- |
-| Python add-on tests | Passed: `39` tests (`OK`), including the release package and README assertions. |
+| Python add-on tests | Passed: `42` tests (`OK`), including the release package and README assertions. |
 | Blender fixture integration | Passed with Blender 5.2.0 LTS; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` for automated device acceptance. |
 | Bundled template library | Passed with bundled template version `1.1.0`; output included `SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`. |
 | Package build and ZIP integrity | Passed under `umask 022` and `umask 077` with byte-identical archives, safe allowlisted paths, `unzip -t` success, and `SCREEN_SYNC_ARCHIVE_MATRIX_PASS`. |
@@ -282,7 +288,7 @@ cleanup before the new file loads.
 Final archive SHA-256 values:
 
 ```text
-c784f4d91f6fe104cbd2b7277ff0cd4da575f01e915b3d4964e338af6a46a2df  figma-screen-sync-blender-0.2.0.zip
+33890d15ea166df3a7107971469ddeb86e1886a0cd7ac508891d338b33489e78  figma-screen-sync-blender-0.2.0.zip
 ce4dcd9ec5ec9549ffd1fc6d6bd469f8837a0c71294a8f2360430336a7be0b42  figma-screen-sync-figma-development-source-0.2.0.zip
 ```
 

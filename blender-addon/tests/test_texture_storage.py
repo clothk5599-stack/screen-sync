@@ -7,6 +7,7 @@ from figma_screen_sync.models import ScreenSource
 from figma_screen_sync.texture_storage import (
     TextureStorageError,
     persist_png,
+    stage_png,
     texture_path,
 )
 
@@ -27,6 +28,16 @@ class TextureStorageTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def _temporary_paths(self):
+        directory = self.root / "ScreenSync"
+        if not directory.is_dir():
+            return []
+        return sorted(
+            path.name
+            for path in directory.iterdir()
+            if path.name.startswith(".")
+        )
 
     def test_unsaved_blend_is_rejected(self):
         with self.assertRaisesRegex(
@@ -60,6 +71,50 @@ class TextureStorageTests(unittest.TestCase):
         self.assertEqual(persist_png(blend, source, b"second"), path)
         self.assertEqual(path.read_bytes(), b"second")
         self.assertEqual(list(path.parent.glob(".*.tmp")), [])
+
+    def test_staged_commit_replaces_existing_bytes_without_temporary_files(self):
+        blend = str(self.root / "Product.blend")
+        source = _source("file-a", "1:2", "Hero")
+        destination = texture_path(blend, source)
+        destination.parent.mkdir()
+        destination.write_bytes(b"old")
+
+        transaction = stage_png(blend, source, b"new")
+        self.assertEqual(destination.read_bytes(), b"old")
+        transaction.replace()
+        self.assertEqual(destination.read_bytes(), b"new")
+        transaction.commit()
+
+        self.assertEqual(destination.read_bytes(), b"new")
+        self.assertEqual(self._temporary_paths(), [])
+
+    def test_staged_rollback_removes_fresh_png_and_temporary_files(self):
+        blend = str(self.root / "Product.blend")
+        source = _source("file-a", "1:2", "Hero")
+        destination = texture_path(blend, source)
+
+        transaction = stage_png(blend, source, b"new")
+        transaction.replace()
+        self.assertEqual(destination.read_bytes(), b"new")
+        transaction.rollback()
+
+        self.assertFalse(destination.exists())
+        self.assertEqual(self._temporary_paths(), [])
+
+    def test_staged_rollback_restores_existing_bytes_without_temporary_files(self):
+        blend = str(self.root / "Product.blend")
+        source = _source("file-a", "1:2", "Hero")
+        destination = texture_path(blend, source)
+        destination.parent.mkdir()
+        destination.write_bytes(b"old-bytes")
+
+        transaction = stage_png(blend, source, b"new-bytes")
+        transaction.replace()
+        self.assertEqual(destination.read_bytes(), b"new-bytes")
+        transaction.rollback()
+
+        self.assertEqual(destination.read_bytes(), b"old-bytes")
+        self.assertEqual(self._temporary_paths(), [])
 
     def test_failed_replace_removes_temporary_file(self):
         with mock.patch(

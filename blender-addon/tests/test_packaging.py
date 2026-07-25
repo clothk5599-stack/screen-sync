@@ -149,7 +149,7 @@ class PackagingTests(unittest.TestCase):
         readme = README.read_text(encoding="utf-8")
 
         self.assertNotIn("delivery report", readme)
-        self.assertIn("Passed: `39` tests (`OK`)", readme)
+        self.assertIn("Passed: `42` tests (`OK`)", readme)
         self.assertIn("`SCREEN_SYNC_BLENDER_INTEGRATION_PASS`", readme)
         self.assertIn("`SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`", readme)
         self.assertIn("Passed: `21/21`", readme)
@@ -162,6 +162,10 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("also packed into the `.blend` file", readme)
         self.assertIn("Save the Blender file before sending from Figma", readme)
         self.assertIn("generated screen is visible", readme)
+        self.assertIn(
+            "restores the prior project PNG byte-for-byte",
+            readme,
+        )
 
     def test_readme_documents_automatic_bridge_shutdown(self):
         readme = README.read_text(encoding="utf-8")

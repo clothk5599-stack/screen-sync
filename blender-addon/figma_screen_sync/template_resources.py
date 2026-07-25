@@ -61,11 +61,19 @@ def _missing_library_error(library_path: Path) -> ScreenSyncError:
     )
 
 
+def _require_resource_library() -> Path:
+    library_path = resource_library_path()
+    if not library_path.is_file():
+        raise _missing_library_error(library_path)
+    return library_path
+
+
 def ensure_template_resources() -> SourceContract:
     try:
         contract = validate_source_contract()
     except ScreenSyncError as error:
         if _local_exact_datablock("objects", SOURCE_OBJECT_NAME) is not None:
+            _require_resource_library()
             raise ScreenSyncError(
                 f"{error}. Use Restore Bundled Template."
             ) from error
@@ -73,6 +81,7 @@ def ensure_template_resources() -> SourceContract:
 
     if not _contract_graph_is_local_editable(contract):
         if _local_exact_datablock("objects", SOURCE_OBJECT_NAME) is not None:
+            _require_resource_library()
             raise ScreenSyncError(
                 f"{SOURCE_OBJECT_NAME} local editable graph. "
                 "Use Restore Bundled Template."
@@ -91,9 +100,7 @@ def restore_bundled_template() -> RestoreResult:
     if source_object is None:
         raise ScreenSyncError(SOURCE_OBJECT_NAME)
 
-    library_path = resource_library_path()
-    if not library_path.is_file():
-        raise _missing_library_error(library_path)
+    library_path = _require_resource_library()
 
     inventory_before = _capture_inventory()
     resource_collection = _local_exact_datablock(
@@ -140,9 +147,7 @@ def restore_bundled_template() -> RestoreResult:
 
 
 def _append_bundled_template() -> SourceContract:
-    library_path = resource_library_path()
-    if not library_path.is_file():
-        raise _missing_library_error(library_path)
+    library_path = _require_resource_library()
 
     inventory_before = _capture_inventory()
     existing_collection = _local_exact_datablock(

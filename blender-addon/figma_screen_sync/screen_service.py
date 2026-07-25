@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 import uuid
@@ -34,7 +35,11 @@ from .constants import (
 from .conversion import physical_size_mm
 from .models import GeneratedNames, ScreenPayload, ScreenSource
 from .naming import build_names
-from .texture_storage import TextureStorageError, persist_png
+from .texture_storage import (
+    PngFileTransaction,
+    TextureStorageError,
+    stage_png,
+)
 
 
 _GENERATED_BY_KEY = "screen_sync_generated_by"
@@ -699,8 +704,11 @@ def create_or_update_screen(
     existing_screen = _find_figma_screen(payload.source)
     owned_datablocks = None
     migration_snapshot = None
+    file_transaction = None
     image = None
     try:
+        file_transaction = _stage_payload_png(payload)
+        file_transaction.replace()
         if existing_screen is not None:
             contract_version = _generated_modifier_contract_version(
                 existing_screen
@@ -737,7 +745,10 @@ def create_or_update_screen(
             width_mm,
             height_mm,
         )
-        image = _persist_payload_image(payload, names.image_name)
+        image = _load_persisted_png(
+            file_transaction.destination,
+            names.image_name,
+        )
         if existing_screen is None:
             parameters = replace(
                 read_device_parameters(contract.source_object),
@@ -751,6 +762,7 @@ def create_or_update_screen(
                 pixel_size=(payload.width_px, payload.height_px),
                 export_scale=payload.export_scale,
                 lock_physical_size=lock_physical_size,
+                commit_callback=file_transaction.commit,
             )
         updated_screen = _update_screen(
             existing_screen,
@@ -764,12 +776,16 @@ def create_or_update_screen(
             image,
             lock_physical_size,
             owned_datablocks,
+            commit_callback=file_transaction.commit,
         )
         return updated_screen
     except Exception as error:
         _remove_image(image)
-        if migration_snapshot is not None:
-            _restore_legacy_migration(migration_snapshot, error)
+        _rollback_figma_transaction(
+            file_transaction,
+            migration_snapshot,
+            error,
+        )
         raise
 
 
@@ -807,6 +823,7 @@ def create_device(
     pixel_size: tuple[int, int] | None = None,
     export_scale: float = 1.0,
     lock_physical_size: bool = False,
+    commit_callback: Callable[[], None] | None = None,
 ) -> bpy.types.Object:
     from .device_parameters import apply_device_parameters
     from .template_resources import ensure_template_resources
@@ -878,6 +895,8 @@ def create_device(
             ownership_id,
         )
         make_generated_screen_visible(generated_object, bpy.context.scene)
+        if commit_callback is not None:
+            commit_callback()
         return generated_object
     except Exception:
         cleanup_images = [image] if image is not None else []
@@ -1073,16 +1092,45 @@ def _load_persisted_png(filepath: Path, image_name: str):
         raise
 
 
-def _persist_payload_image(payload: ScreenPayload, image_name: str):
+def _stage_payload_png(payload: ScreenPayload) -> PngFileTransaction:
     try:
-        filepath = persist_png(
+        return stage_png(
             bpy.data.filepath,
             payload.source,
             payload.image_bytes,
         )
     except TextureStorageError as error:
         raise ScreenSyncError(str(error)) from error
-    return _load_persisted_png(filepath, image_name)
+
+
+def _rollback_figma_transaction(
+    file_transaction: PngFileTransaction | None,
+    migration_snapshot: _LegacyMigrationSnapshot | None,
+    original_error,
+) -> None:
+    rollback_errors = []
+    if file_transaction is not None:
+        try:
+            file_transaction.rollback()
+        except Exception as error:
+            rollback_errors.append(("project PNG", error))
+    if migration_snapshot is not None:
+        try:
+            _restore_legacy_migration(
+                migration_snapshot,
+                original_error,
+            )
+        except Exception as error:
+            rollback_errors.append(("v01c device", error))
+    if rollback_errors:
+        details = "; ".join(
+            f"{label}: {error}"
+            for label, error in rollback_errors
+        )
+        raise ScreenSyncError(
+            f"Figma update rollback failed ({details}). "
+            "Close the Blender file without saving, then reopen it."
+        ) from original_error
 
 
 def _load_local_image(filepath: str):
@@ -1111,6 +1159,7 @@ def _update_screen(
     image,
     lock_physical_size: bool,
     owned_datablocks: OwnedDatablocks,
+    commit_callback: Callable[[], None] | None = None,
 ) -> bpy.types.Object:
     from .device_parameters import apply_device_parameters, read_device_parameters
 
@@ -1154,6 +1203,8 @@ def _update_screen(
         screen.hide_viewport = False
         screen.hide_render = False
         _activate(screen)
+        if commit_callback is not None:
+            commit_callback()
     except Exception:
         screen.name = previous_object_name
         material.name = previous_material_name

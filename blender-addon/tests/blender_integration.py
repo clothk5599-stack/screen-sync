@@ -336,6 +336,225 @@ def _assert_figma_textures_persist_beside_saved_blend():
             raise AssertionError("Reopened Figma texture is not packed")
 
 
+def _texture_transaction_temporary_paths(destination):
+    if not destination.parent.is_dir():
+        return ()
+    return tuple(
+        sorted(
+            path.name
+            for path in destination.parent.iterdir()
+            if path.name.startswith(f".{destination.stem}-")
+        )
+    )
+
+
+def _assert_fresh_create_texture_file_rollback():
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.screen_service import create_or_update_screen
+    from figma_screen_sync.template_resources import ensure_template_resources
+    from figma_screen_sync.texture_storage import texture_path
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+    with tempfile.TemporaryDirectory(
+        prefix="screen-sync-file-transaction-"
+    ) as directory:
+        project_path = Path(directory) / "Project.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+
+        fresh_payload = _payload("file-tx:fresh", "File Transaction Fresh")
+        fresh_path = texture_path(
+            bpy.data.filepath,
+            fresh_payload.source,
+        )
+        original_activate = screen_service._activate
+        fresh_replacement_observed = {"value": False}
+
+        def fail_fresh_create(_screen):
+            fresh_replacement_observed["value"] = (
+                fresh_path.is_file()
+                and fresh_path.read_bytes() == fresh_payload.image_bytes
+            )
+            raise RuntimeError("controlled fresh create after PNG replacement")
+
+        screen_service._activate = fail_fresh_create
+        try:
+            _assert_raises(
+                lambda: create_or_update_screen(fresh_payload),
+                RuntimeError,
+                "controlled fresh create after PNG replacement",
+            )
+        finally:
+            screen_service._activate = original_activate
+        if not fresh_replacement_observed["value"]:
+            raise AssertionError(
+                "Fresh create failure did not occur after PNG replacement"
+            )
+        if fresh_path.exists():
+            raise AssertionError("Fresh create failure retained the project PNG")
+        if _texture_transaction_temporary_paths(fresh_path):
+            raise AssertionError(
+                "Fresh create failure retained PNG transaction files"
+            )
+        if _screen_for_node("file-tx:fresh") is not None:
+            raise AssertionError("Fresh create failure retained a Figma screen")
+
+
+def _assert_existing_update_texture_file_rollback():
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.screen_service import create_or_update_screen
+    from figma_screen_sync.template_resources import ensure_template_resources
+    from figma_screen_sync.texture_storage import texture_path
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+    with tempfile.TemporaryDirectory(
+        prefix="screen-sync-file-transaction-"
+    ) as directory:
+        project_path = Path(directory) / "Project.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        original_payload = _payload(
+            "file-tx:update",
+            "File Transaction Existing",
+        )
+        existing_screen = create_or_update_screen(original_payload)
+        existing_path = texture_path(
+            bpy.data.filepath,
+            original_payload.source,
+        )
+        old_bytes = b"preexisting-project-png-bytes"
+        existing_path.write_bytes(old_bytes)
+        existing_state = _generated_device_state(existing_screen)
+        update_payload = _payload(
+            "file-tx:update",
+            "File Transaction Existing Updated",
+            width_px=640,
+            height_px=360,
+        )
+        original_activate = screen_service._activate
+        update_replacement_observed = {"value": False}
+
+        def fail_existing_update(_screen):
+            update_replacement_observed["value"] = (
+                existing_path.read_bytes() == update_payload.image_bytes
+            )
+            raise RuntimeError("controlled existing update after PNG replacement")
+
+        screen_service._activate = fail_existing_update
+        try:
+            _assert_raises(
+                lambda: create_or_update_screen(update_payload),
+                RuntimeError,
+                "controlled existing update after PNG replacement",
+            )
+        finally:
+            screen_service._activate = original_activate
+        if not update_replacement_observed["value"]:
+            raise AssertionError(
+                "Existing update failure did not occur after PNG replacement"
+            )
+        if existing_path.read_bytes() != old_bytes:
+            raise AssertionError(
+                "Existing update failure did not restore exact project PNG bytes"
+            )
+        if _texture_transaction_temporary_paths(existing_path):
+            raise AssertionError(
+                "Existing update failure retained PNG transaction files"
+            )
+        if _generated_device_state(existing_screen) != existing_state:
+            raise AssertionError(
+                "Existing update file rollback changed the Blender device"
+            )
+
+
+def _assert_v01c_texture_file_rollback():
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.screen_service import (
+        ScreenSyncError,
+        create_or_update_screen,
+    )
+    from figma_screen_sync.template_resources import restore_bundled_template
+    from figma_screen_sync.texture_storage import texture_path
+
+    fixture_path = _v01c_fixture_path()
+    fixture_mtime_ns = fixture_path.stat().st_mtime_ns
+    bpy.ops.wm.open_mainfile(filepath=str(fixture_path), load_ui=False)
+    legacy_device = _create_v01c_generated_figma_device(
+        "file-tx:v01c",
+        "File Transaction Legacy",
+    )
+    with tempfile.TemporaryDirectory(
+        prefix="screen-sync-v01c-file-transaction-"
+    ) as directory:
+        project_path = Path(directory) / "V01cFileTransaction.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        restore_bundled_template()
+
+        payload = _payload(
+            "file-tx:v01c",
+            "File Transaction Legacy Updated",
+        )
+        destination = texture_path(bpy.data.filepath, payload.source)
+        destination.parent.mkdir(exist_ok=True)
+        old_bytes = b"preexisting-v01c-project-png-bytes"
+        destination.write_bytes(old_bytes)
+        legacy_state = _generated_device_state(legacy_device)
+        replacement_observed = {"value": False}
+        original_write = screen_service._write_migration_material_input
+
+        def fail_migration_after_replacement(modifier, socket_id, material):
+            original_write(modifier, socket_id, material)
+            if socket_id == "Socket_15":
+                replacement_observed["value"] = (
+                    destination.read_bytes() == payload.image_bytes
+                )
+                raise RuntimeError(
+                    "controlled v01c migration after PNG replacement"
+                )
+
+        screen_service._write_migration_material_input = (
+            fail_migration_after_replacement
+        )
+        try:
+            _assert_raises(
+                lambda: create_or_update_screen(payload),
+                ScreenSyncError,
+                "Delete the incompatible Screen Sync device, then resend it "
+                "from Figma.",
+            )
+        finally:
+            screen_service._write_migration_material_input = original_write
+        if not replacement_observed["value"]:
+            raise AssertionError(
+                "v01c migration failure did not occur after PNG replacement"
+            )
+        if destination.read_bytes() != old_bytes:
+            raise AssertionError(
+                "v01c migration failure did not restore exact project PNG bytes"
+            )
+        if _texture_transaction_temporary_paths(destination):
+            raise AssertionError(
+                "v01c migration failure retained PNG transaction files"
+            )
+        if _generated_device_state(legacy_device) != legacy_state:
+            raise AssertionError(
+                "v01c file rollback changed the legacy Blender device"
+            )
+    if fixture_path.stat().st_mtime_ns != fixture_mtime_ns:
+        raise AssertionError(
+            "v01c file transaction scenario modified the fixture"
+        )
+
+
 def _assert_generated_screen_visible(screen):
     if screen.hide_viewport or screen.hide_render:
         raise AssertionError("Generated screen inherited template hide flags")
@@ -4699,6 +4918,62 @@ def _assert_template_error_guidance_distinguishes_missing_library():
         template_resources.resource_library_path = original_library_path
 
 
+def _assert_missing_library_precedes_incompatible_source_guidance():
+    import figma_screen_sync.operators as operators
+    import figma_screen_sync.template_resources as template_resources
+    from figma_screen_sync.constants import SOURCE_OBJECT_NAME
+    from figma_screen_sync.screen_service import ScreenSyncError
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    incompatible_mesh = bpy.data.meshes.new(
+        "Missing Library Incompatible Source Mesh"
+    )
+    incompatible_source = bpy.data.objects.new(
+        SOURCE_OBJECT_NAME,
+        incompatible_mesh,
+    )
+    bpy.context.scene.collection.objects.link(incompatible_source)
+    inventory_before = _resource_inventory()
+    original_library_path = template_resources.resource_library_path
+    template_resources.resource_library_path = lambda: Path(
+        "/missing/screen_creator_library.blend"
+    )
+    try:
+        try:
+            template_resources.ensure_template_resources()
+        except ScreenSyncError as error:
+            if "Reinstall the Screen Sync add-on." not in str(error):
+                raise AssertionError(
+                    "Missing library did not take priority over incompatible "
+                    f"source guidance: {error}"
+                ) from error
+            if "Restore Bundled Template" in str(error):
+                raise AssertionError(
+                    "Missing library service guidance still instructed Restore"
+                ) from error
+            operator_message = operators._spawn_error_message(
+                "template",
+                error,
+            )
+        else:
+            raise AssertionError(
+                "Missing library with incompatible source was not rejected"
+            )
+    finally:
+        template_resources.resource_library_path = original_library_path
+    if operator_message != (
+        "Device spawn failed: Reinstall the Screen Sync add-on, then try again."
+    ):
+        raise AssertionError(
+            "Operator did not prioritize reinstall guidance: "
+            f"{operator_message}"
+        )
+    if _resource_inventory() != inventory_before:
+        raise AssertionError(
+            "Missing library precedence check mutated the incompatible source"
+        )
+
+
 def _assert_spawn_operator_and_curated_panel():
     import figma_screen_sync as addon
     import figma_screen_sync.operators as operators
@@ -5632,6 +5907,14 @@ def main():
         _assert_local_import_cleans_image_after_parameter_read_failure()
         _assert_template_error_guidance_distinguishes_missing_library()
         print("SCREEN_SYNC_FINAL_FIX_FOCUSED_PASS")
+        return
+
+    if os.environ.get("SCREEN_SYNC_PNG_TRANSACTION_ONLY") == "1":
+        _assert_fresh_create_texture_file_rollback()
+        _assert_existing_update_texture_file_rollback()
+        _assert_v01c_texture_file_rollback()
+        _assert_missing_library_precedes_incompatible_source_guidance()
+        print("SCREEN_SYNC_PNG_TRANSACTION_FOCUSED_PASS")
         return
 
     _assert_blank_start_initializes_template()
