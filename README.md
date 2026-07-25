@@ -11,16 +11,16 @@ screen. It uses a local bridge and a 160 DPI design conversion.
 
 ## Release artifacts
 
-- `dist/figma-screen-sync-blender-0.1.0.zip` — Blender add-on archive. Its
+- `dist/figma-screen-sync-blender-0.2.0.zip` — Blender add-on archive. Its
   archive root is `figma_screen_sync/`.
-- `dist/figma-screen-sync-figma-development-source-0.1.0.zip` — Figma
+- `dist/figma-screen-sync-figma-development-source-0.2.0.zip` — Figma
   development/private-plugin source files: `manifest.json`, `code.js`,
   `protocol.js`, and `ui.html`.
 
 Build both archives from the repository root:
 
 ```bash
-screen-sync/blender-addon/package-addon.sh
+blender-addon/package-addon.sh
 ```
 
 The packager uses explicit file allowlists, removes Python caches from staging,
@@ -53,14 +53,14 @@ identity.
 
 1. In Blender, open **Edit → Preferences → Add-ons**.
 2. Use **Install from Disk** and select
-   `figma-screen-sync-blender-0.1.0.zip`; do not unpack this archive first.
+   `figma-screen-sync-blender-0.2.0.zip`; do not unpack this archive first.
 3. Enable **Figma Screen Sync**.
-4. Open any existing or blank Blender file; you do not need to open `ScreenTool_v01c.blend`.
+4. Open any existing or blank Blender file; you do not need `ScreenTool_v01d.blend`.
 5. In the 3D Viewport sidebar, open the **Screen Sync** tab.
 
 ## Built-in screen template
 
-Bundled template version: `1.0.0`.
+Bundled template version: `1.1.0`.
 
 The add-on automatically initializes the bundled screen template when you use
 **Start Figma Connection or Import PNG/JPG**. This works in a new General file,
@@ -79,9 +79,14 @@ bundled template and preserves the previous source as a uniquely named backup
 in **Screen Sync Resources**. These backups remain in the saved `.blend` file
 so custom work is not silently discarded.
 
+**Restore Bundled Template** adopts the bundled template for existing files
+when their exact local source is incompatible. It keeps the prior source as a
+backup, so users can continue from an existing `.blend` without rebuilding a
+device by hand.
+
 ### Figma development plugin
 
-1. Unzip `figma-screen-sync-figma-development-source-0.1.0.zip` into a
+1. Unzip `figma-screen-sync-figma-development-source-0.2.0.zip` into a
    persistent local folder.
 2. In Figma desktop, use **Plugins → Development → Import plugin from
    manifest…** and choose that folder's `manifest.json`.
@@ -135,6 +140,57 @@ Use **Import PNG/JPG** in Blender's **Screen Sync** panel, then choose a local
 Blender file. Local images create independent screens; the Figma physical-size
 lock does not apply to them. Importing also automatically initializes the
 built-in template when the current file does not yet contain it.
+
+## Direct device workflow
+
+**Spawn Device** creates a device without importing an image. Use it in a
+blank or existing Blender file when you want a configured ScreenCreator device
+before artwork is available.
+
+With no generated Screen Sync device selected, the panel is in **Next Device**
+mode: its values become the defaults for the next device created with
+**Spawn Device**. Select a generated Screen Sync device to enter **Selected
+Device** mode; the same panel edits that selected device live without changing
+the defaults for the next device.
+
+The **Device Dimensions (mm)** section uses explicit millimeter labels. All
+device measurements are millimeters (`mm`), including Width and Height, so a
+`120 mm × 80 mm` device has those physical dimensions in Blender.
+
+Each generated device gets an independent screen material: only `CID_Screen`
+is duplicated. `CID_Body` and `CID_ScreenBevel.001` remain shared, so body and
+bevel edits stay consistent while each screen can display independent artwork.
+The **Curve Deform** selector chooses a curve object for the selected or next
+device; enable it only after choosing the curve that should drive the bend.
+
+## Maintainer template rebuild
+
+`ScreenTool_v01d.blend` is a maintainer rebuild source, not an end-user
+requirement. End users install the bundled add-on archive; maintainers rebuild
+the bundled `1.1.0` template only when updating the curated source contract.
+
+From the repository root, rebuild the bundled library with:
+
+```bash
+SCREEN_SYNC_SOURCE_BLEND="/Volumes/Work/H_H-Design/Google Drive/Design/42dot/Others/ScreenTool/01-workfiles/ScreenTool_v01d.blend" \
+SCREEN_SYNC_TEMPLATE_LIBRARY="$PWD/blender-addon/figma_screen_sync/resources/screen_creator_library.blend" \
+"/Applications/Blender.app/Contents/MacOS/Blender" --factory-startup -b \
+  --python-exit-code 1 --python blender-addon/scripts/build_template_library.py
+```
+
+Validate the rebuilt library before packaging:
+
+```bash
+SCREEN_SYNC_TEMPLATE_LIBRARY="$PWD/blender-addon/figma_screen_sync/resources/screen_creator_library.blend" \
+"/Applications/Blender.app/Contents/MacOS/Blender" --factory-startup -b \
+  --python-exit-code 1 --python blender-addon/tests/template_library_validation.py
+```
+
+Then create both release archives:
+
+```bash
+blender-addon/package-addon.sh
+```
 
 ## Physical sizing and export scale
 
@@ -202,19 +258,17 @@ cleanup before the new file loads.
 
 | Check | Result |
 | --- | --- |
-| Python add-on tests | Passed: 36 tests, including texture persistence, authenticated session close, stale-token rejection, loopback bridge, README shutdown documentation, and exact package allowlist coverage. |
-| Blender fixture integration | Passed with Blender 5.2.0 LTS using `--python-exit-code 1`; output included `SCREEN_SYNC_BLENDER_INTEGRATION_PASS` and covered automatic exit cleanup, project-local packed textures, generated-screen visibility, blank-file initialization, restore backups, and save/reopen behavior. |
-| Blender natural-exit reproduction | Passed with an active bridge and no explicit disconnect; output included `SCREEN_SYNC_EXIT_BRIDGE_READY` followed by `Blender quit`. |
-| Bundled template library | Passed with Blender 5.2.0 LTS; output included `SCREEN_SYNC_TEMPLATE_LIBRARY_PASS`. |
-| Package build | Passed from unrelated working directories under `umask 022` and `umask 077`; both archive pairs were byte-identical. |
-| ZIP integrity | Passed for both archives; `unzip -t` reported no errors, paths were safe, contents matched the exact allowlists, all archived files were mode `0644`, and no stale ZIP remained. |
-| Figma plugin Node tests | 19 of 21 passed with the bundled Codex Node runtime. Two pre-existing `selection.test.js` harness failures remain (`figmaHarness.ui.onmessage is not a function`); all other tests passed, including inline disconnect success and network-failure behavior. |
+| Python add-on tests | Release 0.2.0 verification evidence is recorded in the delivery report. |
+| Blender fixture integration | Automated Blender acceptance is recorded from the 0.2.0 release matrix; this is not a live interactive desktop claim. |
+| Bundled template library | Validated against bundled template version `1.1.0` for release 0.2.0. |
+| Package build and ZIP integrity | Rebuilt from exact allowlists under `umask 022` and `umask 077`; final hashes below identify the release archives. |
+| Figma plugin Node tests | Release 0.2.0 verification evidence is recorded in the delivery report; live Figma desktop acceptance remains unclaimed. |
 
 Final archive SHA-256 values:
 
 ```text
-cf4b04cc41bd9e767844e8700a863c4eb38b2c4525096f182493f4e648fd3dd4  figma-screen-sync-blender-0.1.0.zip
-ce4dcd9ec5ec9549ffd1fc6d6bd469f8837a0c71294a8f2360430336a7be0b42  figma-screen-sync-figma-development-source-0.1.0.zip
+f2058559492986cb1c91f5d40315d27b1fe1a5a986bf6d57fc1cb138da76a077  figma-screen-sync-blender-0.2.0.zip
+ce4dcd9ec5ec9549ffd1fc6d6bd469f8837a0c71294a8f2360430336a7be0b42  figma-screen-sync-figma-development-source-0.2.0.zip
 ```
 
 ### Manual status and limitations

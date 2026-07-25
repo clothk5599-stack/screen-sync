@@ -74,10 +74,14 @@ find "$stage_dir" -type d -exec chmod 0755 {} +
 find "$stage_dir" -type f -exec chmod 0644 {} +
 find "$stage_dir" -exec touch -h -t 200001010000 {} +
 
-blender_archive="$dist_dir/figma-screen-sync-blender-0.1.0.zip"
-figma_archive="$dist_dir/figma-screen-sync-figma-development-source-0.1.0.zip"
-legacy_figma_archive="$dist_dir/figma-screen-sync-figma-0.1.0.zip"
-rm -f "$blender_archive" "$figma_archive" "$legacy_figma_archive"
+blender_archive="$dist_dir/figma-screen-sync-blender-0.2.0.zip"
+figma_archive="$dist_dir/figma-screen-sync-figma-development-source-0.2.0.zip"
+legacy_archives=(
+  "$dist_dir/figma-screen-sync-blender-0.1.0.zip"
+  "$dist_dir/figma-screen-sync-figma-development-source-0.1.0.zip"
+  "$dist_dir/figma-screen-sync-figma-0.1.0.zip"
+)
+rm -f "$blender_archive" "$figma_archive" "${legacy_archives[@]}"
 
 (
   cd "$stage_dir/blender"

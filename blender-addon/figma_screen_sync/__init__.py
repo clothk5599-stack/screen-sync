@@ -15,7 +15,7 @@ from .bridge import BridgeController
 bl_info = {
     "name": "Figma Screen Sync",
     "author": "H_H Design",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (5, 2, 0),
     "location": "3D View > Sidebar > Screen Sync",
     "description": "Create physically accurate screens from Figma frames or local images",
