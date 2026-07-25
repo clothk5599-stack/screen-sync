@@ -2832,6 +2832,37 @@ def _set_scene_device_parameters(scene, parameters):
         setattr(scene, property_name, getattr(parameters, field_name))
 
 
+def _select_object_for_device_property_sync(target):
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = target
+    target.select_set(True)
+    bpy.ops.object.select_pattern(
+        pattern=target.name,
+        case_sensitive=True,
+        extend=False,
+    )
+
+
+def _require_registered_device_selection_handler():
+    import figma_screen_sync.device_properties as device_properties
+
+    handler = device_properties._selection_change_handler
+    registrations = sum(
+        registered_handler is handler
+        for registered_handler in bpy.app.handlers.depsgraph_update_post
+    )
+    if registrations != 1:
+        raise AssertionError(
+            "Expected one device selection-change handler, "
+            f"received {registrations}"
+        )
+    if not hasattr(handler, "_bpy_persistent"):
+        raise AssertionError(
+            "Device selection-change handler is not persistent"
+        )
+    return handler
+
+
 def _assert_device_property_bridge():
     import figma_screen_sync as addon
     import figma_screen_sync.device_properties as device_properties
@@ -2853,6 +2884,7 @@ def _assert_device_property_bridge():
     generated_device = None
     try:
         scene = bpy.context.scene
+        _require_registered_device_selection_handler()
         _assert_device_property_metadata()
         _assert_device_parameters_equal(
             device_properties.parameters_from_context(bpy.context),
@@ -2912,6 +2944,24 @@ def _assert_device_property_bridge():
         reopened_curve = bpy.data.objects.get(curve_name)
         if reopened_curve is None:
             raise AssertionError("Save/reopen lost the next-device curve object")
+        selected_curve_data = bpy.data.curves.new(
+            "Screen Sync Selected Curve",
+            type="CURVE",
+        )
+        selected_curve = bpy.data.objects.new(
+            "Screen Sync Selected Curve",
+            selected_curve_data,
+        )
+        scene.collection.objects.link(selected_curve)
+        failure_curve_data = bpy.data.curves.new(
+            "Screen Sync Failure Curve",
+            type="CURVE",
+        )
+        failure_curve = bpy.data.objects.new(
+            "Screen Sync Failure Curve",
+            failure_curve_data,
+        )
+        scene.collection.objects.link(failure_curve)
         persisted_parameters = replace(
             next_device_parameters,
             curve_object=reopened_curve,
@@ -2935,10 +2985,15 @@ def _assert_device_property_bridge():
             bevel_shape=0.6,
             curve_vertices=8,
             curve_enabled=False,
-            curve_object=None,
+            curve_object=selected_curve,
             curve_axis=(1.0, 0.0, 0.0),
         )
         generated_device = spawn_device(selected_parameters)
+        _select_object_for_device_property_sync(generated_device)
+        if scene.screen_sync_device_curve_object is not selected_curve:
+            raise AssertionError(
+                "Direct Curve Object read did not follow active selection"
+            )
         if (
             device_properties.active_generated_device(bpy.context)
             is not generated_device
@@ -2968,7 +3023,7 @@ def _assert_device_property_bridge():
             bevel_shape=0.25,
             curve_vertices=20,
             curve_enabled=True,
-            curve_object=reopened_curve,
+            curve_object=selected_curve,
             curve_axis=(0.0, 0.0, 1.0),
         )
         _set_scene_device_parameters(scene, updated_parameters)
@@ -3002,18 +3057,103 @@ def _assert_device_property_bridge():
             141.0,
         )
 
+        selected_before_failures = read_device_parameters(generated_device)
+        original_read_device_parameters = (
+            device_properties.read_device_parameters
+        )
+
+        def fail_device_parameter_read(_screen):
+            raise RuntimeError("controlled selected-device read failure")
+
+        device_properties.read_device_parameters = fail_device_parameter_read
+        try:
+            _assert_close(
+                scene.screen_sync_device_width_mm,
+                selected_before_failures.width_mm,
+            )
+            expected_read_message = (
+                "Device parameter read failed: controlled selected-device "
+                "read failure. Reselect a valid Screen Sync device or restore "
+                "the bundled template."
+            )
+            if scene.screen_sync_last_message != expected_read_message:
+                raise AssertionError(
+                    "Selected-device read failure did not surface an "
+                    "actionable status"
+                )
+            scene.screen_sync_device_width_mm = 199.0
+            scene.screen_sync_device_curve_object = failure_curve
+            if scene.screen_sync_device_curve_object is not selected_curve:
+                raise AssertionError(
+                    "Failed selected-device pointer write was not restored"
+                )
+        finally:
+            device_properties.read_device_parameters = (
+                original_read_device_parameters
+            )
+
+        original_apply_device_parameters = (
+            device_properties.apply_device_parameters
+        )
+
+        def fail_device_parameter_apply(_screen, _parameters):
+            raise RuntimeError("controlled selected-device apply failure")
+
+        device_properties.apply_device_parameters = fail_device_parameter_apply
+        try:
+            scene.screen_sync_device_height_mm = 177.0
+            scene.screen_sync_device_curve_object = failure_curve
+            expected_write_message = (
+                "Device parameter update failed: controlled selected-device "
+                "apply failure. Reselect a valid Screen Sync device or restore "
+                "the bundled template."
+            )
+            if scene.screen_sync_last_message != expected_write_message:
+                raise AssertionError(
+                    "Selected-device write failure did not surface an "
+                    "actionable status"
+                )
+            if scene.screen_sync_device_curve_object is not selected_curve:
+                raise AssertionError(
+                    "Apply failure left the public Curve Object changed"
+                )
+        finally:
+            device_properties.apply_device_parameters = (
+                original_apply_device_parameters
+            )
+        _assert_device_parameters_equal(
+            read_device_parameters(generated_device),
+            selected_before_failures,
+            "Failure injection changed selected-device parameters",
+        )
+
         bpy.ops.object.select_all(action="DESELECT")
         bpy.context.view_layer.objects.active = None
+        if scene.screen_sync_device_curve_object is not reopened_curve:
+            raise AssertionError(
+                "Direct Curve Object read did not restore defaults on deselect"
+            )
         _assert_device_parameters_equal(
             device_properties.parameters_from_context(bpy.context),
             persisted_parameters,
-            "Deselection did not restore next-device scene defaults",
+            "Read/write failures mutated next-device scene defaults",
         )
 
-        generated_device.select_set(True)
-        bpy.context.view_layer.objects.active = generated_device
-        bpy.data.objects.remove(generated_device, do_unlink=True)
+        _select_object_for_device_property_sync(generated_device)
+        if scene.screen_sync_device_curve_object is not selected_curve:
+            raise AssertionError(
+                "Curve Object did not resynchronize after reselection"
+            )
+        delete_result = bpy.ops.object.delete()
+        if delete_result != {"FINISHED"}:
+            raise AssertionError(
+                f"Generated-device deletion failed: {delete_result}"
+            )
         generated_device = None
+        if scene.screen_sync_device_curve_object is not reopened_curve:
+            raise AssertionError(
+                "Direct Curve Object read did not restore defaults on deletion"
+            )
         _assert_device_parameters_equal(
             device_properties.parameters_from_context(bpy.context),
             persisted_parameters,
@@ -3556,6 +3696,7 @@ def _assert_unregistered_addon_state(
     timer,
     load_handler=None,
     exit_handler=None,
+    selection_handler=None,
 ):
     if bpy.app.timers.is_registered(timer):
         raise AssertionError("Add-on cleanup left a persistent timer registered")
@@ -3565,6 +3706,20 @@ def _assert_unregistered_addon_state(
     handler = exit_handler or getattr(addon, "_exit_pre_handler", None)
     if handler is not None and handler in bpy.app.handlers.exit_pre:
         raise AssertionError("Add-on cleanup left an exit_pre handler registered")
+    if selection_handler is None:
+        try:
+            import figma_screen_sync.device_properties as device_properties
+
+            selection_handler = device_properties._selection_change_handler
+        except (AttributeError, ModuleNotFoundError):
+            selection_handler = None
+    if (
+        selection_handler is not None
+        and selection_handler in bpy.app.handlers.depsgraph_update_post
+    ):
+        raise AssertionError(
+            "Add-on cleanup left the device selection-change handler registered"
+        )
     if getattr(bpy.types, "SCREEN_SYNC_PT_main", None) is not None:
         raise AssertionError("Add-on cleanup left the panel registered")
     if getattr(bpy.types, "SCREEN_SYNC_OT_restore_template", None) is not None:
@@ -3620,6 +3775,33 @@ def _assert_endpoint_closed(port):
 def _assert_partial_register_rolls_back(addon):
     addon.unregister()
     timer = addon._main_thread_timer
+    import figma_screen_sync.device_properties as device_properties
+
+    original_register_selection_handler = (
+        device_properties._register_selection_change_handler
+    )
+
+    def fail_after_registering_selection_handler():
+        original_register_selection_handler()
+        raise RuntimeError(
+            "controlled selection handler registration failure"
+        )
+
+    device_properties._register_selection_change_handler = (
+        fail_after_registering_selection_handler
+    )
+    try:
+        _assert_raises(
+            addon.register,
+            RuntimeError,
+            "controlled selection handler registration failure",
+        )
+    finally:
+        device_properties._register_selection_change_handler = (
+            original_register_selection_handler
+        )
+    _assert_unregistered_addon_state(addon, timer)
+
     original_register_timer = addon._register_timer
 
     def fail_after_registering_timer():
@@ -3877,6 +4059,7 @@ def _assert_addon_registration_and_lifecycle():
         timer = addon._main_thread_timer
         load_handler = _require_registered_load_handler(addon)
         exit_handler = _require_registered_exit_handler(addon)
+        selection_handler = _require_registered_device_selection_handler()
         addon.register()
         if not bpy.app.timers.is_registered(timer):
             raise AssertionError("Repeated registration removed the timer")
@@ -3884,6 +4067,13 @@ def _assert_addon_registration_and_lifecycle():
             raise AssertionError("Repeated registration replaced the load_pre handler")
         if _require_registered_exit_handler(addon) is not exit_handler:
             raise AssertionError("Repeated registration replaced the exit_pre handler")
+        if (
+            _require_registered_device_selection_handler()
+            is not selection_handler
+        ):
+            raise AssertionError(
+                "Repeated registration replaced the device selection handler"
+            )
         import_operator = bpy.ops.screen_sync.import_image.get_rna_type()
         if import_operator.properties["filter_glob"].default != "*.png;*.jpg;*.jpeg":
             raise AssertionError("Local image operator is missing the required file filter")
@@ -4115,6 +4305,7 @@ def _assert_addon_registration_and_lifecycle():
         old_timer = addon._main_thread_timer
         old_load_handler = addon._load_pre_handler
         old_exit_handler = addon._exit_pre_handler
+        old_selection_handler = selection_handler
         old_controller = addon.get_bridge_controller()
         addon = importlib.reload(addon)
         if old_controller._is_running():
@@ -4124,6 +4315,7 @@ def _assert_addon_registration_and_lifecycle():
             old_timer,
             old_load_handler,
             old_exit_handler,
+            old_selection_handler,
         )
         addon.register()
         if not bpy.app.timers.is_registered(addon._main_thread_timer):
@@ -4135,6 +4327,7 @@ def _assert_addon_registration_and_lifecycle():
                 )
         _require_registered_load_handler(addon)
         _require_registered_exit_handler(addon)
+        _require_registered_device_selection_handler()
         if bpy.app.timers.is_registered(old_timer):
             raise AssertionError("Reload left a duplicate prior timer callback")
         if old_load_handler in bpy.app.handlers.load_pre:
@@ -4155,6 +4348,11 @@ def main():
         sys.path.insert(0, str(ADDON_ROOT))
 
     from figma_screen_sync.device_parameters import DeviceParameters
+
+    if os.environ.get("SCREEN_SYNC_TASK_3_ONLY") == "1":
+        _assert_device_property_bridge()
+        print("SCREEN_SYNC_TASK_3_FOCUSED_PASS")
+        return
 
     _assert_blank_start_initializes_template()
     _assert_template_resource_blank_initialization()

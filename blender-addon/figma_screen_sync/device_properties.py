@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import re
 from dataclasses import fields, replace
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import (
     BoolProperty,
     FloatProperty,
@@ -22,7 +24,12 @@ _GENERATED_BY_KEY = "screen_sync_generated_by"
 _GENERATED_BY_VALUE = "figma_screen_sync"
 _PROPERTY_PREFIX = "screen_sync_device_"
 _PRIVATE_PROPERTY_PREFIX = "_screen_sync_device_"
+_DEVICE_ERROR_PREFIX = "Device parameter "
+_DEVICE_ERROR_ACTION = (
+    "Reselect a valid Screen Sync device or restore the bundled template."
+)
 _UPDATING_SCENES = set()
+_LAST_DEVICE_PARAMETERS = {}
 
 DEVICE_PROPERTY_NAMES = tuple(
     f"{_PROPERTY_PREFIX}{field.name}" for field in fields(DeviceParameters)
@@ -64,11 +71,16 @@ def _parameters_for_scene(scene, context) -> DeviceParameters:
     if device is not None:
         try:
             parameters = read_device_parameters(device)
-            _synchronize_curve_object_property(scene, parameters.curve_object)
-            return parameters
-        except Exception:
-            pass
+        except Exception as error:
+            parameters = _cached_device_parameters(device) or DeviceParameters()
+            _set_device_parameter_error(scene, "read", error)
+        else:
+            _cache_device_parameters(device, parameters)
+            _clear_device_parameter_error(scene)
+        _synchronize_curve_object_property(scene, parameters.curve_object)
+        return parameters
     parameters = _read_scene_parameters(scene)
+    _clear_device_parameter_error(scene)
     _synchronize_curve_object_property(scene, parameters.curve_object)
     return parameters
 
@@ -122,6 +134,47 @@ def _scene_update_key(scene):
         return id(scene)
 
 
+def _device_update_key(device):
+    try:
+        return device.as_pointer()
+    except (AttributeError, ReferenceError):
+        return id(device)
+
+
+def _cache_device_parameters(device, parameters) -> None:
+    _LAST_DEVICE_PARAMETERS[_device_update_key(device)] = parameters
+
+
+def _cached_device_parameters(device):
+    return _LAST_DEVICE_PARAMETERS.get(_device_update_key(device))
+
+
+def _device_error_message(operation, error) -> str:
+    detail = re.sub(r"\s+", " ", str(error)).strip()
+    if not detail:
+        detail = "unexpected Blender error"
+    return (
+        f"Device parameter {operation} failed: {detail[:180]}. "
+        f"{_DEVICE_ERROR_ACTION}"
+    )
+
+
+def _set_device_parameter_error(scene, operation, error) -> None:
+    if hasattr(scene, "screen_sync_last_message"):
+        scene.screen_sync_last_message = _device_error_message(
+            operation,
+            error,
+        )
+
+
+def _clear_device_parameter_error(scene) -> None:
+    if (
+        hasattr(scene, "screen_sync_last_message")
+        and scene.screen_sync_last_message.startswith(_DEVICE_ERROR_PREFIX)
+    ):
+        scene.screen_sync_last_message = ""
+
+
 def _get_parameter(field_name):
     def get_parameter(scene):
         return getattr(_parameters_for_scene(scene, bpy.context), field_name)
@@ -146,12 +199,31 @@ def _assign_parameter(scene, field_name, value, context) -> None:
             return
         try:
             parameters = read_device_parameters(device)
+        except Exception as error:
+            cached_parameters = _cached_device_parameters(device)
+            if cached_parameters is not None:
+                _set_curve_object_property(
+                    scene,
+                    cached_parameters.curve_object,
+                )
+            _set_device_parameter_error(scene, "read", error)
+            return
+        _cache_device_parameters(device, parameters)
+        updated_parameters = replace(parameters, **{field_name: value})
+        try:
             apply_device_parameters(
                 device,
-                replace(parameters, **{field_name: value}),
+                updated_parameters,
             )
-        except Exception:
-            _store_scene_default(scene, field_name, value)
+        except Exception as error:
+            _set_curve_object_property(
+                scene,
+                parameters.curve_object,
+            )
+            _set_device_parameter_error(scene, "update", error)
+            return
+        _cache_device_parameters(device, updated_parameters)
+        _clear_device_parameter_error(scene)
     finally:
         _UPDATING_SCENES.discard(update_key)
 
@@ -176,6 +248,14 @@ def _synchronize_curve_object_property(scene, curve_object) -> None:
     update_key = _scene_update_key(scene)
     if update_key in _UPDATING_SCENES:
         return
+    _UPDATING_SCENES.add(update_key)
+    try:
+        _set_curve_object_property(scene, curve_object)
+    finally:
+        _UPDATING_SCENES.discard(update_key)
+
+
+def _set_curve_object_property(scene, curve_object) -> None:
     try:
         current_curve_object = scene.screen_sync_device_curve_object
         if current_curve_object is curve_object:
@@ -183,11 +263,39 @@ def _synchronize_curve_object_property(scene, curve_object) -> None:
     except (AttributeError, ReferenceError):
         if curve_object is None:
             return
-    _UPDATING_SCENES.add(update_key)
+    scene.screen_sync_device_curve_object = curve_object
+
+
+@persistent
+def _selection_change_handler(_scene, _depsgraph) -> None:
     try:
-        scene.screen_sync_device_curve_object = curve_object
-    finally:
-        _UPDATING_SCENES.discard(update_key)
+        context = bpy.context
+        scene = context.scene
+        if hasattr(scene, "screen_sync_device_curve_object"):
+            _parameters_for_scene(scene, context)
+    except Exception as error:
+        try:
+            _set_device_parameter_error(
+                bpy.context.scene,
+                "selection synchronization",
+                error,
+            )
+        except Exception:
+            pass
+
+
+def _register_selection_change_handler() -> None:
+    if _selection_change_handler not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(
+            _selection_change_handler
+        )
+
+
+def _unregister_selection_change_handler() -> None:
+    if _selection_change_handler in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(
+            _selection_change_handler
+        )
 
 
 def _device_property_definitions():
@@ -353,15 +461,20 @@ def register_device_properties() -> None:
         for property_name, definition in _device_property_definitions():
             setattr(bpy.types.Scene, property_name, definition)
             registered_properties.append(property_name)
+        _register_selection_change_handler()
     except Exception:
+        _unregister_selection_change_handler()
         for property_name in reversed(registered_properties):
             if hasattr(bpy.types.Scene, property_name):
                 delattr(bpy.types.Scene, property_name)
         raise
+    _selection_change_handler(None, None)
 
 
 def unregister_device_properties() -> None:
+    _unregister_selection_change_handler()
     for property_name in reversed(DEVICE_PROPERTY_NAMES):
         if hasattr(bpy.types.Scene, property_name):
             delattr(bpy.types.Scene, property_name)
     _UPDATING_SCENES.clear()
+    _LAST_DEVICE_PARAMETERS.clear()
