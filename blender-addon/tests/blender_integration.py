@@ -555,6 +555,132 @@ def _assert_v01c_texture_file_rollback():
         )
 
 
+def _assert_superseded_image_cleanup_is_best_effort():
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.screen_service import create_or_update_screen
+    from figma_screen_sync.template_resources import ensure_template_resources
+    from figma_screen_sync.texture_storage import texture_path
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+    with tempfile.TemporaryDirectory(
+        prefix="screen-sync-cleanup-transaction-"
+    ) as directory:
+        project_path = Path(directory) / "Project.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        original_payload = _payload(
+            "cleanup-tx:update",
+            "Cleanup Transaction Existing",
+        )
+        screen = create_or_update_screen(original_payload)
+        old_image = _image(screen)
+        update_payload = _payload(
+            "cleanup-tx:update",
+            "Cleanup Transaction Updated",
+            width_px=640,
+            height_px=360,
+        )
+        destination = texture_path(bpy.data.filepath, update_payload.source)
+        original_remove_image = screen_service._remove_image
+        cleanup_observed = {"value": False}
+
+        def fail_superseded_image_cleanup(image):
+            if image is old_image:
+                cleanup_observed["value"] = True
+                raise RuntimeError("controlled superseded image cleanup failure")
+            return original_remove_image(image)
+
+        screen_service._remove_image = fail_superseded_image_cleanup
+        try:
+            updated = create_or_update_screen(update_payload)
+        finally:
+            screen_service._remove_image = original_remove_image
+        if not cleanup_observed["value"]:
+            raise AssertionError("Superseded image cleanup failure was not injected")
+        if updated is not screen:
+            raise AssertionError("Cleanup failure changed the updated screen identity")
+        if destination.read_bytes() != update_payload.image_bytes:
+            raise AssertionError("Cleanup failure rolled back a committed project PNG")
+        if _image(screen) is old_image:
+            raise AssertionError("Cleanup failure restored the superseded image")
+        if _texture_transaction_temporary_paths(destination):
+            raise AssertionError("Cleanup failure retained PNG transaction files")
+
+
+def _assert_rollback_runs_when_new_image_cleanup_fails():
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.screen_service import create_or_update_screen
+    from figma_screen_sync.template_resources import ensure_template_resources
+    from figma_screen_sync.texture_storage import texture_path
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+    with tempfile.TemporaryDirectory(
+        prefix="screen-sync-cleanup-transaction-"
+    ) as directory:
+        project_path = Path(directory) / "Project.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        original_payload = _payload(
+            "cleanup-tx:rollback",
+            "Cleanup Rollback Existing",
+        )
+        screen = create_or_update_screen(original_payload)
+        destination = texture_path(bpy.data.filepath, original_payload.source)
+        old_bytes = b"cleanup-rollback-original-bytes"
+        destination.write_bytes(old_bytes)
+        previous_state = _generated_device_state(screen)
+        update_payload = _payload(
+            "cleanup-tx:rollback",
+            "Cleanup Rollback Updated",
+            width_px=640,
+            height_px=360,
+        )
+        original_activate = screen_service._activate
+        original_remove_image = screen_service._remove_image
+        new_image = {"value": None}
+
+        def fail_update(screen_object):
+            new_image["value"] = _image(screen_object)
+            raise RuntimeError("controlled update failure before rollback")
+
+        def fail_new_image_cleanup(image):
+            if image is new_image["value"]:
+                raise RuntimeError("controlled new image cleanup failure")
+            return original_remove_image(image)
+
+        screen_service._activate = fail_update
+        screen_service._remove_image = fail_new_image_cleanup
+        try:
+            _assert_raises(
+                lambda: create_or_update_screen(update_payload),
+                RuntimeError,
+                "controlled update failure before rollback",
+            )
+        finally:
+            screen_service._activate = original_activate
+            screen_service._remove_image = original_remove_image
+        if new_image["value"] is None:
+            raise AssertionError("New image cleanup failure was not injected")
+        if destination.read_bytes() != old_bytes:
+            raise AssertionError(
+                "New image cleanup failure prevented project PNG rollback"
+            )
+        if _generated_device_state(screen) != previous_state:
+            raise AssertionError(
+                "New image cleanup failure prevented Blender device rollback"
+            )
+        if _texture_transaction_temporary_paths(destination):
+            raise AssertionError(
+                "New image cleanup failure retained PNG transaction files"
+            )
+
+
 def _assert_generated_screen_visible(screen):
     if screen.hide_viewport or screen.hide_render:
         raise AssertionError("Generated screen inherited template hide flags")
@@ -5913,6 +6039,8 @@ def main():
         _assert_fresh_create_texture_file_rollback()
         _assert_existing_update_texture_file_rollback()
         _assert_v01c_texture_file_rollback()
+        _assert_superseded_image_cleanup_is_best_effort()
+        _assert_rollback_runs_when_new_image_cleanup_fails()
         _assert_missing_library_precedes_incompatible_source_guidance()
         print("SCREEN_SYNC_PNG_TRANSACTION_FOCUSED_PASS")
         return

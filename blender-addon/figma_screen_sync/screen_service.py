@@ -780,7 +780,7 @@ def create_or_update_screen(
         )
         return updated_screen
     except Exception as error:
-        _remove_image(image)
+        _remove_image_best_effort(image)
         _rollback_figma_transaction(
             file_transaction,
             migration_snapshot,
@@ -1223,7 +1223,7 @@ def _update_screen(
         and old_image.get("screen_sync_generated")
         and old_image.users == 0
     ):
-        _remove_image(old_image)
+        _remove_image_best_effort(old_image)
     return screen
 
 
@@ -1408,3 +1408,14 @@ def _remove_image(image) -> None:
             bpy.data.images.remove(image, do_unlink=True)
     except ReferenceError:
         pass
+
+
+def _remove_image_best_effort(image) -> None:
+    try:
+        _remove_image(image)
+    except Exception:
+        try:
+            if image is not None and image.users == 0:
+                bpy.data.images.remove(image, do_unlink=True)
+        except Exception:
+            pass
