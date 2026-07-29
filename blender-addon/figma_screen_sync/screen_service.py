@@ -1217,13 +1217,7 @@ def _update_screen(
         screen.hide_render = previous_hide_render
         raise
 
-    if (
-        old_image is not None
-        and old_image != image
-        and old_image.get("screen_sync_generated")
-        and old_image.users == 0
-    ):
-        _remove_image_best_effort(old_image)
+    _remove_superseded_image_best_effort(old_image, image)
     return screen
 
 
@@ -1419,3 +1413,20 @@ def _remove_image_best_effort(image) -> None:
                 bpy.data.images.remove(image, do_unlink=True)
         except Exception:
             pass
+
+
+def _superseded_image_is_removable(old_image, new_image) -> bool:
+    return bool(
+        old_image is not None
+        and old_image != new_image
+        and old_image.get("screen_sync_generated")
+        and old_image.users == 0
+    )
+
+
+def _remove_superseded_image_best_effort(old_image, new_image) -> None:
+    try:
+        if _superseded_image_is_removable(old_image, new_image):
+            _remove_image_best_effort(old_image)
+    except Exception:
+        pass

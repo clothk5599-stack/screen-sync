@@ -288,7 +288,7 @@ cleanup before the new file loads.
 Final archive SHA-256 values:
 
 ```text
-8bcd110cee676c523fe2967fe20595032258b10531527b5cf6f4ff7d41f974fe  figma-screen-sync-blender-0.2.0.zip
+682853acea178efd65c5edd9c254eba7287b65afa474ae82bf924903bd196552  figma-screen-sync-blender-0.2.0.zip
 ce4dcd9ec5ec9549ffd1fc6d6bd469f8837a0c71294a8f2360430336a7be0b42  figma-screen-sync-figma-development-source-0.2.0.zip
 ```
 

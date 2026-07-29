@@ -610,6 +610,56 @@ def _assert_superseded_image_cleanup_is_best_effort():
             raise AssertionError("Cleanup failure retained PNG transaction files")
 
 
+def _assert_superseded_image_predicate_is_best_effort():
+    import figma_screen_sync.screen_service as screen_service
+    from figma_screen_sync.screen_service import create_or_update_screen
+    from figma_screen_sync.template_resources import ensure_template_resources
+    from figma_screen_sync.texture_storage import texture_path
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ensure_template_resources()
+    with tempfile.TemporaryDirectory(
+        prefix="screen-sync-cleanup-predicate-"
+    ) as directory:
+        project_path = Path(directory) / "Project.blend"
+        bpy.ops.wm.save_as_mainfile(
+            filepath=str(project_path),
+            check_existing=False,
+        )
+        original_payload = _payload(
+            "cleanup-predicate:update",
+            "Cleanup Predicate Existing",
+        )
+        screen = create_or_update_screen(original_payload)
+        update_payload = _payload(
+            "cleanup-predicate:update",
+            "Cleanup Predicate Updated",
+            width_px=640,
+            height_px=360,
+        )
+        destination = texture_path(bpy.data.filepath, update_payload.source)
+        original_predicate = screen_service._superseded_image_is_removable
+        predicate_observed = {"value": False}
+
+        def fail_cleanup_predicate(_old_image, _new_image):
+            predicate_observed["value"] = True
+            raise RuntimeError("controlled superseded image predicate failure")
+
+        screen_service._superseded_image_is_removable = fail_cleanup_predicate
+        try:
+            updated = create_or_update_screen(update_payload)
+        finally:
+            screen_service._superseded_image_is_removable = original_predicate
+        if not predicate_observed["value"]:
+            raise AssertionError("Superseded image predicate failure was not injected")
+        if updated is not screen:
+            raise AssertionError("Predicate failure changed the updated screen identity")
+        if destination.read_bytes() != update_payload.image_bytes:
+            raise AssertionError("Predicate failure rolled back a committed project PNG")
+        if _texture_transaction_temporary_paths(destination):
+            raise AssertionError("Predicate failure retained PNG transaction files")
+
+
 def _assert_rollback_runs_when_new_image_cleanup_fails():
     import figma_screen_sync.screen_service as screen_service
     from figma_screen_sync.screen_service import create_or_update_screen
@@ -6040,6 +6090,7 @@ def main():
         _assert_existing_update_texture_file_rollback()
         _assert_v01c_texture_file_rollback()
         _assert_superseded_image_cleanup_is_best_effort()
+        _assert_superseded_image_predicate_is_best_effort()
         _assert_rollback_runs_when_new_image_cleanup_fails()
         _assert_missing_library_precedes_incompatible_source_guidance()
         print("SCREEN_SYNC_PNG_TRANSACTION_FOCUSED_PASS")
