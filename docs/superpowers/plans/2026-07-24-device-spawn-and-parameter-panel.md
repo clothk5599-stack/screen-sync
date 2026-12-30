@@ -110,7 +110,7 @@ socket is required with the expected Blender type.
 Run:
 
 ```bash
-SCREEN_SYNC_SOURCE_BLEND="/Volumes/Work/H_H-Design/Google Drive/Design/42dot/Others/ScreenTool/01-workfiles/ScreenTool_v01d.blend" \
+SCREEN_SYNC_SOURCE_BLEND="/path/to/ScreenTool_v01d.blend" \
 SCREEN_SYNC_TEMPLATE_LIBRARY="$PWD/blender-addon/figma_screen_sync/resources/screen_creator_library.blend" \
 "/Applications/Blender.app/Contents/MacOS/Blender" --factory-startup -b \
   --python-exit-code 1 --python blender-addon/scripts/build_template_library.py
@@ -191,7 +191,7 @@ outside `[0.0, 1.0]`.
 Run:
 
 ```bash
-SCREEN_SYNC_BLEND_FIXTURE="/Volumes/Work/H_H-Design/Google Drive/Design/42dot/Others/ScreenTool/01-workfiles/ScreenTool_v01d.blend" \
+SCREEN_SYNC_BLEND_FIXTURE="/path/to/ScreenTool_v01d.blend" \
 "/Applications/Blender.app/Contents/MacOS/Blender" --factory-startup -b \
   --python-exit-code 1 --python blender-addon/tests/blender_integration.py
 ```
@@ -529,10 +529,10 @@ Run:
 PYTHONPATH=blender-addon python3 -m unittest discover \
   -s blender-addon/tests -p 'test_*.py'
 
-/Users/hht/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node \
+node \
   --test figma-plugin/tests/*.test.js
 
-SCREEN_SYNC_BLEND_FIXTURE="/Volumes/Work/H_H-Design/Google Drive/Design/42dot/Others/ScreenTool/01-workfiles/ScreenTool_v01d.blend" \
+SCREEN_SYNC_BLEND_FIXTURE="/path/to/ScreenTool_v01d.blend" \
 "/Applications/Blender.app/Contents/MacOS/Blender" --factory-startup -b \
   --python-exit-code 1 --python blender-addon/tests/blender_integration.py
 

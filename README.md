@@ -193,7 +193,7 @@ the bundled `1.1.0` template only when updating the curated source contract.
 From the repository root, rebuild the bundled library with:
 
 ```bash
-SCREEN_SYNC_SOURCE_BLEND="/Volumes/Work/H_H-Design/Google Drive/Design/42dot/Others/ScreenTool/01-workfiles/ScreenTool_v01d.blend" \
+SCREEN_SYNC_SOURCE_BLEND="/path/to/ScreenTool_v01d.blend" \
 SCREEN_SYNC_TEMPLATE_LIBRARY="$PWD/blender-addon/figma_screen_sync/resources/screen_creator_library.blend" \
 "/Applications/Blender.app/Contents/MacOS/Blender" --factory-startup -b \
   --python-exit-code 1 --python blender-addon/scripts/build_template_library.py

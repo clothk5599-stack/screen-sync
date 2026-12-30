@@ -387,7 +387,7 @@ Expected: all Python add-on tests pass.
 Run:
 
 ```bash
-/Users/hung/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node \
+node \
   --test figma-plugin/tests/*.test.js
 ```
 

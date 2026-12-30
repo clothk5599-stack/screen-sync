@@ -136,7 +136,7 @@ class PackagingTests(unittest.TestCase):
             "**Curve Deform** selector chooses a curve object",
             "`ScreenTool_v01d.blend` is a maintainer rebuild source",
             "**Restore Bundled Template** adopts the bundled template for existing files",
-            "SCREEN_SYNC_SOURCE_BLEND=\"/Volumes/Work/H_H-Design/Google Drive/Design/42dot/Others/ScreenTool/01-workfiles/ScreenTool_v01d.blend\"",
+            "SCREEN_SYNC_SOURCE_BLEND=\"/path/to/ScreenTool_v01d.blend\"",
             "blender-addon/scripts/build_template_library.py",
             "blender-addon/tests/template_library_validation.py",
             "blender-addon/package-addon.sh",
